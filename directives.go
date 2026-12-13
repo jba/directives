@@ -40,7 +40,6 @@ type Inspector struct {
 	dirs  []ast.Directive // sorted by position
 	decls []Decl          // passed to New
 	errs  []error         // sorted by position; see Errors
-	why   []errInfo       // why[i] describes errs[i]
 
 	mu    sync.Mutex
 	nodes map[ast.Node][]ast.Directive // built by the first call to ForNode
@@ -76,7 +75,7 @@ func New(pass *analysis.Pass, decls []Decl) *Inspector {
 				d, ok := ast.ParseDirective(c.Slash, c.Text)
 				if !ok {
 					if tool, ok := malformedTool(c.Text); ok {
-						in.errorf(errInfo{pos: c.Slash, tool: tool}, "malformed directive %q", c.Text)
+						in.addError(&directiveError{pos: c.Slash, tool: tool, msg: fmt.Sprintf("malformed directive %q", c.Text)})
 					}
 					continue
 				}
@@ -97,18 +96,21 @@ func New(pass *analysis.Pass, decls []Decl) *Inspector {
 // File-level directives precede the package clause.
 func (in *Inspector) checkGoDirective(d ast.Directive, fileLevel bool) {
 	args, err := d.ParseArgs()
-	info := errInfo{pos: d.Slash}
+	de := &directiveError{pos: d.Slash}
 	if err == nil && len(args) >= 2 {
-		info.path = args[1].Arg
+		de.path = args[1].Arg
 	}
 	switch {
 	case !fileLevel:
-		in.errorf(info, "//go:directive must precede the package clause")
+		de.msg = "//go:directive must precede the package clause"
 	case err != nil:
-		in.errorf(info, "invalid //go:directive: %v", err)
+		de.msg = fmt.Sprintf("invalid //go:directive: %v", err)
 	case len(args) != 2 || !validTool(args[0].Arg):
-		in.errorf(info, "invalid //go:directive: want //go:directive PREFIX PATH")
+		de.msg = "invalid //go:directive: want //go:directive PREFIX PATH"
+	default:
+		return
 	}
+	in.addError(de)
 }
 
 // goDirectivePrefix returns the PREFIX of d, a //go:directive before the
@@ -124,28 +126,30 @@ func goDirectivePrefix(d ast.Directive, path string) (string, bool) {
 	return args[0].Arg, true
 }
 
-// errorf records an error at info.pos, prefixed with its file and line.
-func (in *Inspector) errorf(info errInfo, format string, args ...any) {
-	p := in.fset.Position(info.pos)
-	in.errs = append(in.errs, fmt.Errorf("%s:%d: %s", p.Filename, p.Line, fmt.Sprintf(format, args...)))
-	in.why = append(in.why, info)
+// A directiveError is an error in a directive comment.
+type directiveError struct {
+	posn token.Position // of the comment
+	pos  token.Pos      // of the comment
+	tool string         // tool of a malformed directive
+	path string         // PATH argument of an invalid //go:directive, if known
+	msg  string
 }
 
-// sortErrors sorts in.errs and in.why by position.
+func (e *directiveError) Error() string {
+	return fmt.Sprintf("%s:%d: %s", e.posn.Filename, e.posn.Line, e.msg)
+}
+
+// addError records e, setting its file position.
+func (in *Inspector) addError(e *directiveError) {
+	e.posn = in.fset.Position(e.pos)
+	in.errs = append(in.errs, e)
+}
+
+// sortErrors sorts in.errs by position.
 func (in *Inspector) sortErrors() {
-	if len(in.errs) == 0 {
-		return
-	}
-	idx := make([]int, len(in.errs))
-	for i := range idx {
-		idx[i] = i
-	}
-	slices.SortStableFunc(idx, func(i, j int) int { return cmp.Compare(in.why[i].pos, in.why[j].pos) })
-	errs, why := make([]error, len(idx)), make([]errInfo, len(idx))
-	for k, i := range idx {
-		errs[k], why[k] = in.errs[i], in.why[i]
-	}
-	in.errs, in.why = errs, why
+	slices.SortStableFunc(in.errs, func(a, b error) int {
+		return cmp.Compare(a.(*directiveError).pos, b.(*directiveError).pos)
+	})
 }
 
 // Errors returns the errors found in in's files, in position order.
@@ -160,13 +164,6 @@ func (in *Inspector) sortErrors() {
 // //go:directive lines whose PATH matches the analyzer.
 func (in *Inspector) Errors() []error {
 	return in.errs
-}
-
-// errInfo describes an error, for Filter.
-type errInfo struct {
-	pos  token.Pos
-	tool string // tool of a malformed directive
-	path string // PATH argument of an invalid //go:directive, if known
 }
 
 func byPos(a, b ast.Directive) int { return cmp.Compare(a.Slash, b.Slash) }
@@ -282,10 +279,9 @@ func (in *Inspector) Filter(a *analysis.Analyzer, defaultPrefix string) *Inspect
 				out.dirs = append(out.dirs, d)
 			}
 		}
-		for i, info := range in.why {
-			if info.tool == defaultPrefix {
-				out.errs = append(out.errs, in.errs[i])
-				out.why = append(out.why, info)
+		for _, err := range in.errs {
+			if err.(*directiveError).tool == defaultPrefix {
+				out.errs = append(out.errs, err)
 			}
 		}
 		return out
@@ -318,11 +314,11 @@ func (in *Inspector) Filter(a *analysis.Analyzer, defaultPrefix string) *Inspect
 				out.dirs = append(out.dirs, d)
 			}
 		}
-		for i, info := range in.why {
-			if f.FileStart <= info.pos && info.pos <= f.FileEnd &&
-				(info.tool != "" && ps[info.tool] || info.path != "" && info.path == path) {
-				out.errs = append(out.errs, in.errs[i])
-				out.why = append(out.why, info)
+		for _, err := range in.errs {
+			e := err.(*directiveError)
+			if f.FileStart <= e.pos && e.pos <= f.FileEnd &&
+				(e.tool != "" && ps[e.tool] || e.path != "" && e.path == path) {
+				out.errs = append(out.errs, err)
 			}
 		}
 	}
