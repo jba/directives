@@ -6,16 +6,15 @@ package directives
 
 import (
 	"cmp"
+	"fmt"
 	"go/ast"
 	"go/token"
 	"iter"
-	"log"
 	"reflect"
 	"runtime"
 	"slices"
 	"strings"
 	"sync"
-	"unicode"
 
 	"golang.org/x/tools/go/analysis"
 )
@@ -40,6 +39,8 @@ type Inspector struct {
 	files []*ast.File
 	dirs  []ast.Directive // sorted by position
 	decls []Decl          // passed to New
+	errs  []error         // sorted by position; see Errors
+	why   []errInfo       // why[i] describes errs[i]
 
 	mu    sync.Mutex
 	nodes map[ast.Node][]ast.Directive // built by the first call to ForNode
@@ -58,29 +59,114 @@ type Decl struct {
 // The decls are the initial prefix declarations used by [Inspector.Filter]
 // for every file. They may be nil.
 //
-// A line comment that begins with "//tool:", where tool is a valid tool name,
-// but that is not a valid directive, is malformed. For example, "//tool:"
-// alone, "//tool: name" and "//tool:Name" are malformed. A malformed
-// directive is included as a Directive with an empty Name, whose Args holds
-// the text following the colon, without leading or trailing space.
+// New records an error for each of the following:
+//   - A line comment that begins with "//tool:", where tool is a valid tool
+//     name, but that is not a valid directive. For example, "//tool:" alone,
+//     "//tool: name" and "//tool:Name" are malformed. A malformed directive
+//     is not otherwise part of the Inspector.
+//   - A //go:directive that does not precede the package clause, or that
+//     does not have the form described at [Inspector.Filter].
+//
+// See [Inspector.Errors].
 func New(pass *analysis.Pass, decls []Decl) *Inspector {
-	var dirs []ast.Directive
+	in := &Inspector{fset: pass.Fset, files: pass.Files, decls: slices.Clone(decls)}
 	for _, f := range pass.Files {
 		for _, g := range f.Comments {
 			for _, c := range g.List {
 				d, ok := ast.ParseDirective(c.Slash, c.Text)
 				if !ok {
-					d, ok = parseMalformedDirective(c.Slash, c.Text)
+					if tool, ok := malformedTool(c.Text); ok {
+						in.errorf(errInfo{pos: c.Slash, tool: tool}, "malformed directive %q", c.Text)
+					}
+					continue
 				}
-				if ok {
-					dirs = append(dirs, d)
+				in.dirs = append(in.dirs, d)
+				if d.Tool == "go" && d.Name == "directive" {
+					in.checkGoDirective(d, c.Slash < f.Package)
 				}
 			}
 		}
 	}
 	// Each file's comments are in order, but the files need not be.
-	slices.SortFunc(dirs, byPos)
-	return &Inspector{fset: pass.Fset, files: pass.Files, dirs: dirs, decls: slices.Clone(decls)}
+	slices.SortFunc(in.dirs, byPos)
+	in.sortErrors()
+	return in
+}
+
+// checkGoDirective records an error if the //go:directive d is invalid.
+// File-level directives precede the package clause.
+func (in *Inspector) checkGoDirective(d ast.Directive, fileLevel bool) {
+	args, err := d.ParseArgs()
+	info := errInfo{pos: d.Slash}
+	if err == nil && len(args) >= 2 {
+		info.path = args[1].Arg
+	}
+	switch {
+	case !fileLevel:
+		in.errorf(info, "//go:directive must precede the package clause")
+	case err != nil:
+		in.errorf(info, "invalid //go:directive: %v", err)
+	case len(args) != 2 || !validTool(args[0].Arg):
+		in.errorf(info, "invalid //go:directive: want //go:directive PREFIX PATH")
+	}
+}
+
+// goDirectivePrefix returns the PREFIX of d, a //go:directive before the
+// package clause, if d is valid and its PATH is path.
+func goDirectivePrefix(d ast.Directive, path string) (string, bool) {
+	if d.Tool != "go" || d.Name != "directive" {
+		return "", false
+	}
+	args, err := d.ParseArgs()
+	if err != nil || len(args) != 2 || !validTool(args[0].Arg) || args[1].Arg != path {
+		return "", false
+	}
+	return args[0].Arg, true
+}
+
+// errorf records an error at info.pos, prefixed with its file and line.
+func (in *Inspector) errorf(info errInfo, format string, args ...any) {
+	p := in.fset.Position(info.pos)
+	in.errs = append(in.errs, fmt.Errorf("%s:%d: %s", p.Filename, p.Line, fmt.Sprintf(format, args...)))
+	in.why = append(in.why, info)
+}
+
+// sortErrors sorts in.errs and in.why by position.
+func (in *Inspector) sortErrors() {
+	if len(in.errs) == 0 {
+		return
+	}
+	idx := make([]int, len(in.errs))
+	for i := range idx {
+		idx[i] = i
+	}
+	slices.SortStableFunc(idx, func(i, j int) int { return cmp.Compare(in.why[i].pos, in.why[j].pos) })
+	errs, why := make([]error, len(idx)), make([]errInfo, len(idx))
+	for k, i := range idx {
+		errs[k], why[k] = in.errs[i], in.why[i]
+	}
+	in.errs, in.why = errs, why
+}
+
+// Errors returns the errors found in in's files, in position order.
+// Each error message begins with the file and line of the comment
+// containing the error.
+// The caller must not modify the result.
+//
+// The errors of an Inspector returned by [New] are described there.
+// The errors of an Inspector returned by [Inspector.Filter] are those
+// meant for its analyzer: those for malformed directives whose tool is
+// one of the analyzer's prefixes in the file, and those for invalid
+// //go:directive lines whose PATH matches the analyzer.
+func (in *Inspector) Errors() []error {
+	return in.errs
+}
+
+// errInfo describes an error, for Filter.
+type errInfo struct {
+	pos  token.Pos
+	tool string // tool of a malformed directive
+	path string // PATH argument of an invalid //go:directive, if known
 }
 
 func byPos(a, b ast.Directive) int { return cmp.Compare(a.Slash, b.Slash) }
@@ -182,8 +268,7 @@ func (in *Inspector) All() iter.Seq[ast.Directive] {
 // It is an error to call Filter on an Inspector returned by Filter.
 //
 // A //go:directive is file-level if it precedes the package clause.
-// A //go:directive that does not have two arguments, or whose PREFIX is not a
-// valid tool name, is logged and ignored.
+// Invalid //go:directive lines are ignored (see [New] and [Inspector.Errors]).
 //
 // The import path of a's package is determined by reflection, from the
 // symbol name of a.Run. If a.Run is defined in a different package from
@@ -195,6 +280,12 @@ func (in *Inspector) Filter(a *analysis.Analyzer, defaultPrefix string) *Inspect
 		for _, d := range in.dirs {
 			if d.Tool == defaultPrefix {
 				out.dirs = append(out.dirs, d)
+			}
+		}
+		for i, info := range in.why {
+			if info.tool == defaultPrefix {
+				out.errs = append(out.errs, in.errs[i])
+				out.why = append(out.why, info)
 			}
 		}
 		return out
@@ -212,20 +303,8 @@ func (in *Inspector) Filter(a *analysis.Analyzer, defaultPrefix string) *Inspect
 		fdirs := in.between(f.FileStart, f.FileEnd+1)
 		ps := make(map[string]bool)
 		for _, d := range in.between(f.FileStart, f.Package) {
-			if d.Tool != "go" || d.Name != "directive" {
-				continue
-			}
-			args, err := d.ParseArgs()
-			if err != nil {
-				log.Printf("%s: invalid //go:directive: %v", in.fset.Position(d.Slash), err)
-				continue
-			}
-			if len(args) != 2 || !validTool(args[0].Arg) {
-				log.Printf("%s: invalid //go:directive: want //go:directive PREFIX PATH", in.fset.Position(d.Slash))
-				continue
-			}
-			if path != "" && args[1].Arg == path {
-				ps[args[0].Arg] = true
+			if p, ok := goDirectivePrefix(d, path); ok && path != "" {
+				ps[p] = true
 			}
 		}
 		if len(ps) == 0 {
@@ -239,9 +318,17 @@ func (in *Inspector) Filter(a *analysis.Analyzer, defaultPrefix string) *Inspect
 				out.dirs = append(out.dirs, d)
 			}
 		}
+		for i, info := range in.why {
+			if f.FileStart <= info.pos && info.pos <= f.FileEnd &&
+				(info.tool != "" && ps[info.tool] || info.path != "" && info.path == path) {
+				out.errs = append(out.errs, in.errs[i])
+				out.why = append(out.why, info)
+			}
+		}
 	}
 	// The files need not be in position order.
 	slices.SortFunc(out.dirs, byPos)
+	out.sortErrors()
 	return out
 }
 
@@ -274,22 +361,18 @@ func funcPkgPath(name string) string {
 	return name[:i] + strings.ReplaceAll(name[i:i+j], "%2e", ".")
 }
 
-// parseMalformedDirective reports whether c, which is not a valid
-// directive, begins with "//tool:" for some valid tool name.
-// If so, it returns a Directive with an empty Name.
-func parseMalformedDirective(pos token.Pos, c string) (ast.Directive, bool) {
+// malformedTool reports whether c, which is not a valid directive,
+// begins with "//tool:" for some valid tool name, and returns the tool.
+func malformedTool(c string) (string, bool) {
 	rest, ok := strings.CutPrefix(c, "//")
 	if !ok {
-		return ast.Directive{}, false
+		return "", false
 	}
-	tool, rest, ok := strings.Cut(rest, ":")
-	if !ok || tool == "" || !validTool(tool) {
-		return ast.Directive{}, false
+	tool, _, ok := strings.Cut(rest, ":")
+	if !ok || !validTool(tool) {
+		return "", false
 	}
-	args := strings.TrimLeftFunc(rest, unicode.IsSpace)
-	argsPos := pos + token.Pos(len(c)-len(args))
-	args = strings.TrimRightFunc(args, unicode.IsSpace)
-	return ast.Directive{Tool: tool, Args: args, Slash: pos, ArgsPos: argsPos}, true
+	return tool, true
 }
 
 // validTool reports whether tool is a valid directive tool name.

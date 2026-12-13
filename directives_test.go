@@ -1,15 +1,11 @@
 package directives
 
 import (
-	"bytes"
 	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
-	"io"
-	"log"
 	"maps"
-	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -100,7 +96,7 @@ func TestNew(t *testing.T) {
 	want := []string{
 		"a.go:2:1 *ast.File chk:pkg(on package)",
 		"a.go:5:1 *ast.FuncDecl chk:simple()",
-		"a.go:12:1 *ast.FuncDecl chk:withargs(a  b   c) other:x() chk:()",
+		"a.go:12:1 *ast.FuncDecl chk:withargs(a  b   c) other:x()",
 		"a.go:16:2 *ast.Field chk:field(x)",
 		"a.go:17:2 *ast.Field chk:trailing()",
 		"a.go:22:2 *ast.ValueSpec chk:spec()",
@@ -108,29 +104,86 @@ func TestNew(t *testing.T) {
 		"a.go:31:2 *ast.ForStmt chk:loop()",
 		"b.go:4:1 *ast.FuncDecl other:inb()",
 	}
+	if got, want := errStrings(in), []string{`a.go:11: malformed directive "//chk:"`}; !slices.Equal(got, want) {
+		t.Errorf("Errors: got %q, want %q", got, want)
+	}
 	if !slices.Equal(got, want) {
 		t.Errorf("got:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 	}
 }
 
-func TestMalformedPositions(t *testing.T) {
-	const src = "package p\n\n//chk:   bad args  \nfunc F() {}\n"
+func TestErrors(t *testing.T) {
+	const src = `//go:directive chk
+//go:directive Bad x
+//go:directive chk "unterminated
+//go:directive chk a b
+//go:directive chk ok
+
+package p
+
+//go:directive late x
+//chk:   bad args
+//chk:Upper
+//http://example.com
+// chk: not a directive (space after //)
+//Note: not a tool (upper case)
+//chk:fine
+func F() {}
+`
 	fset := token.NewFileSet()
 	f, err := parser.ParseFile(fset, "a.go", src, parser.ParseComments)
 	if err != nil {
 		t.Fatal(err)
 	}
-	ds := New(newPass(fset, []*ast.File{f}), nil).ForNode(f.Decls[0])
-	if len(ds) != 1 {
-		t.Fatalf("got %d directives, want 1", len(ds))
+	in := New(newPass(fset, []*ast.File{f}), nil)
+	want := []string{
+		`a.go:1: invalid //go:directive: want //go:directive PREFIX PATH`,
+		`a.go:2: invalid //go:directive: want //go:directive PREFIX PATH`,
+		`a.go:3: invalid //go:directive: `,
+		`a.go:4: invalid //go:directive: want //go:directive PREFIX PATH`,
+		`a.go:9: //go:directive must precede the package clause`,
+		`a.go:10: malformed directive "//chk:   bad args"`,
+		`a.go:11: malformed directive "//chk:Upper"`,
+		`a.go:12: malformed directive "//http://example.com"`,
 	}
-	d := ds[0]
-	if d.Name != "" || d.Args != "bad args" {
-		t.Errorf("got Name %q Args %q, want malformed with Args %q", d.Name, d.Args, "bad args")
+	got := errStrings(in)
+	if len(got) != len(want) {
+		t.Fatalf("got %d errors, want %d:\n%s", len(got), len(want), strings.Join(got, "\n"))
 	}
-	if got, want := fset.Position(d.ArgsPos).Column, len("//chk:   ")+1; got != want {
-		t.Errorf("ArgsPos column = %d, want %d", got, want)
+	for i := range got {
+		if !strings.HasPrefix(got[i], want[i]) {
+			t.Errorf("error %d: got %q, want prefix %q", i, got[i], want[i])
+		}
 	}
+	// Errors are not cloned.
+	if e1, e2 := in.Errors(), in.Errors(); &e1[0] != &e2[0] {
+		t.Error("Errors returned different slices")
+	}
+	// Malformed directives are not directives. (A misplaced
+	// //go:directive is still a directive.)
+	var names []string
+	for _, d := range in.ForNode(f.Decls[0]) {
+		names = append(names, d.Tool+":"+d.Name)
+	}
+	if want := []string{"go:directive", "chk:fine"}; !slices.Equal(names, want) {
+		t.Errorf("ForNode: got %v, want %v", names, want)
+	}
+	// A filtered Inspector keeps the malformed directives of its prefixes.
+	if got, want := errStrings(in.Filter(nil, "chk")), []string{
+		`a.go:10: malformed directive "//chk:   bad args"`,
+		`a.go:11: malformed directive "//chk:Upper"`,
+	}; !slices.Equal(got, want) {
+		t.Errorf("Filter(nil, chk): got %q, want %q", got, want)
+	}
+}
+
+// errStrings returns the messages of in.Errors().
+func errStrings(in *Inspector) []string {
+	var s []string
+	for _, err := range in.Errors() {
+		s = append(s, err.Error())
+	}
+	return s
 }
 
 // testAnalyzer's Run is in this package, so its path is github.com/jba/directives.
@@ -203,7 +256,7 @@ type T struct {
 	X int //chk:c2
 }
 `,
-		// Invalid //go:directive lines are ignored (and logged).
+		// Invalid //go:directive lines are ignored (and are errors).
 		"d.go": `//go:directive chk
 //go:directive Bad ` + thisPath + `
 //go:directive chk "unterminated
@@ -235,14 +288,11 @@ var W int
 	}
 	in := New(newPass(fset, astFiles), nil)
 
-	var logbuf bytes.Buffer
-	log.SetOutput(&logbuf)
 	out := in.Filter(testAnalyzer, "def")
-	log.SetOutput(os.Stderr)
 
 	got := describe(fset, astFiles, out)
 	want := []string{
-		"a.go:12:1 *ast.FuncDecl chk:a1() xyz:a3() chk:(malformed)",
+		"a.go:12:1 *ast.FuncDecl chk:a1() xyz:a3()",
 		"b.go:7:1 *ast.FuncDecl def:b2()",
 		"c.go:5:2 *ast.Field def:c1()",
 		"d.go:9:1 *ast.GenDecl def:d2()",
@@ -251,10 +301,19 @@ var W int
 	if !slices.Equal(got, want) {
 		t.Errorf("got:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 	}
-	for _, want := range []string{"d.go:1:1: invalid //go:directive", "d.go:2:1: invalid //go:directive", "d.go:3:1: invalid //go:directive: "} {
-		if !strings.Contains(logbuf.String(), want) {
-			t.Errorf("log %q does not contain %q", logbuf.String(), want)
-		}
+	// The base Inspector has all the errors. The filtered one has the
+	// malformed chk directive in a.go, where chk is the analyzer's,
+	// and the invalid //go:directive whose PATH is the analyzer's.
+	// (d.go:1 has no PATH, and d.go:3 cannot be parsed.)
+	if got := len(in.Errors()); got != 4 {
+		t.Errorf("base Inspector has %d errors, want 4: %v", got, in.Errors())
+	}
+	wantErrs := []string{
+		`a.go:11: malformed directive "//chk: malformed"`,
+		`d.go:2: invalid //go:directive: want //go:directive PREFIX PATH`,
+	}
+	if got := errStrings(out); !slices.Equal(got, wantErrs) {
+		t.Errorf("Errors: got %q, want %q", got, wantErrs)
 	}
 
 	// The original is unchanged.
@@ -264,9 +323,11 @@ var W int
 
 	// An analyzer from another package sees "other" in a.go and b.go,
 	// and the default prefix elsewhere.
-	log.SetOutput(io.Discard)
-	got = describe(fset, astFiles, in.Filter(inspect.Analyzer, "def"))
-	log.SetOutput(os.Stderr)
+	other := in.Filter(inspect.Analyzer, "def")
+	got = describe(fset, astFiles, other)
+	if errs := other.Errors(); errs != nil {
+		t.Errorf("inspect.Analyzer: unexpected errors %v", errs)
+	}
 	want = []string{
 		"a.go:12:1 *ast.FuncDecl other:a4()",
 		"c.go:5:2 *ast.Field def:c1()",
@@ -384,20 +445,16 @@ func A() {}
 	}
 	in := New(newPass(fset, []*ast.File{f}), []Decl{{"ini", thisPath}})
 
-	// //go:directive lines and decls are ignored, and the invalid
-	// //go:directive is not even examined (so not logged).
-	var logbuf bytes.Buffer
-	log.SetOutput(&logbuf)
+	// //go:directive lines and decls are ignored, and so are their errors.
 	out := in.Filter(nil, "def")
-	log.SetOutput(os.Stderr)
 
 	got := describe(fset, []*ast.File{f}, out)
 	want := []string{"a.go:10:1 *ast.FuncDecl def:a3() def:a4(x)"}
 	if !slices.Equal(got, want) {
 		t.Errorf("got:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 	}
-	if logbuf.Len() != 0 {
-		t.Errorf("unexpected log output: %q", logbuf.String())
+	if len(in.Errors()) != 1 || out.Errors() != nil {
+		t.Errorf("errors: base %v, filtered %v; want 1 and none", in.Errors(), out.Errors())
 	}
 }
 
