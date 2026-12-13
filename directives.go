@@ -10,6 +10,7 @@ import (
 	"log"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"unicode"
 
@@ -22,6 +23,20 @@ type Inspector struct {
 	fset       *token.FileSet
 	files      []*ast.File
 	directives map[ast.Node][]ast.Directive
+	prefixes   []prefixPath // added by AddPrefix, in order
+}
+
+// A prefixPath associates a directive prefix with an analyzer package path.
+type prefixPath struct {
+	prefix, path string
+}
+
+// AddPrefix declares that directives with the given prefix (tool) are meant
+// for the analyzer whose package path is path (see [Inspector.Filter]).
+// The declarations made by AddPrefix apply to every file that does not
+// override them with //go:directive lines.
+func (in *Inspector) AddPrefix(prefix, path string) {
+	in.prefixes = append(in.prefixes, prefixPath{prefix, path})
 }
 
 // New returns an Inspector for the directives of all tools in the
@@ -102,10 +117,17 @@ func validTool(tool string) bool {
 //	//go:directive PREFIX PATH
 //
 // where PATH is the import path of the package declaring the analyzer
-// (see below). For each file, Filter keeps the directives whose Tool is the
-// PREFIX of a //go:directive in that file whose PATH matches a. If the file
-// has no //go:directive whose PATH matches a, Filter keeps the directives
-// whose Tool is defaultPrefix.
+// (see below). For each file, Filter selects a set of prefixes and keeps the
+// directives whose Tool is in the set:
+//
+//   - If the file has a //go:directive whose PATH matches a, the set is
+//     the PREFIXes of those lines.
+//   - Otherwise, if pairs added with [Inspector.AddPrefix] have a path that
+//     matches a, the set is their prefixes.
+//   - Otherwise, the set is {defaultPrefix}.
+//
+// So the pairs added with AddPrefix are the initial set for every file,
+// overridden in a file by its //go:directive lines for a.
 //
 // A //go:directive is file-level if it is associated with the *ast.File
 // (see [ast.NewCommentMap]), as is a comment before the package clause.
@@ -122,6 +144,14 @@ func (in *Inspector) Filter(a *analysis.Analyzer, defaultPrefix string) *Inspect
 		fset:       in.fset,
 		files:      in.files,
 		directives: make(map[ast.Node][]ast.Directive),
+		prefixes:   slices.Clone(in.prefixes),
+	}
+	// The prefixes from AddPrefix.
+	initial := make(map[string]bool)
+	for _, pp := range in.prefixes {
+		if path != "" && pp.path == path {
+			initial[pp.prefix] = true
+		}
 	}
 	// The prefixes selected for each file.
 	prefixes := make(map[*ast.File]map[string]bool)
@@ -145,7 +175,10 @@ func (in *Inspector) Filter(a *analysis.Analyzer, defaultPrefix string) *Inspect
 			}
 		}
 		if len(ps) == 0 {
-			ps[defaultPrefix] = true
+			ps = initial
+		}
+		if len(ps) == 0 {
+			ps = map[string]bool{defaultPrefix: true}
 		}
 		prefixes[f] = ps
 	}

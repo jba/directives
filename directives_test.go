@@ -296,3 +296,69 @@ func describe(fset *token.FileSet, files []*ast.File, in *Inspector) []string {
 	}
 	return got
 }
+
+func TestAddPrefix(t *testing.T) {
+	files := map[string]string{
+		// No //go:directive: the AddPrefix pairs apply.
+		"a.go": `package p
+
+//ini:a1
+//two:a2
+//def:a3
+//zzz:a4
+func A() {}
+`,
+		// A //go:directive for this analyzer overrides them.
+		"b.go": `//go:directive own ` + thisPath + `
+
+package p
+
+//ini:b1
+//own:b2
+//def:b3
+func B() {}
+`,
+		// A //go:directive for another analyzer does not.
+		"c.go": `//go:directive zzz example.com/other
+
+package p
+
+//ini:c1
+//zzz:c2
+func C() {}
+`,
+	}
+	fset := token.NewFileSet()
+	var astFiles []*ast.File
+	for _, name := range slices.Sorted(maps.Keys(files)) {
+		f, err := parser.ParseFile(fset, name, files[name], parser.ParseComments|parser.SkipObjectResolution)
+		if err != nil {
+			t.Fatal(err)
+		}
+		astFiles = append(astFiles, f)
+	}
+	in := New(newPass(fset, astFiles))
+
+	check := func(name string, in *Inspector, want []string) {
+		t.Helper()
+		got := describe(fset, astFiles, in.Filter(testAnalyzer, "def"))
+		if !slices.Equal(got, want) {
+			t.Errorf("%s: got:\n%s\nwant:\n%s", name, strings.Join(got, "\n"), strings.Join(want, "\n"))
+		}
+	}
+
+	// Without AddPrefix, the default applies where there is no override.
+	check("no AddPrefix", in, []string{
+		"a.go:7:1 *ast.FuncDecl def:a3()",
+		"b.go:8:1 *ast.FuncDecl own:b2()",
+	})
+
+	in.AddPrefix("ini", thisPath)
+	in.AddPrefix("two", thisPath)
+	in.AddPrefix("zzz", "example.com/other") // for another analyzer
+	check("AddPrefix", in, []string{
+		"a.go:7:1 *ast.FuncDecl ini:a1() two:a2()",
+		"b.go:8:1 *ast.FuncDecl own:b2()",
+		"c.go:7:1 *ast.FuncDecl ini:c1()",
+	})
+}
