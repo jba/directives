@@ -18,6 +18,8 @@ import (
 // An Inspector holds the directives of a set of files, grouped by the node
 // they apply to.
 type Inspector struct {
+	fset             *token.FileSet
+	files            []*ast.File
 	directives       map[ast.Node][]ast.Directive
 	goDirectiveDecls []Decl // declarations of the package's go.directives file
 }
@@ -54,7 +56,7 @@ func New(pass *analysis.Pass) *Inspector {
 			}
 		}
 	}
-	in := &Inspector{directives: m}
+	in := &Inspector{fset: pass.Fset, files: pass.Files, directives: m}
 	for _, file := range pass.OtherFiles {
 		if filepath.Base(file) != DirectivesFile {
 			continue
