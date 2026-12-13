@@ -517,17 +517,17 @@ var V int
 
 	for line, want := range map[int][]string{
 		1:  nil,
-		2:  nil,
-		3:  nil,                  // the directive's own line
-		4:  {"above"},            // F begins here
-		5:  {"trailing", "stmt"}, // //chk:trailing attaches to the first statement
+		3:  {"above"},
+		4:  {"trailing"},
+		5:  {"stmt"},
 		6:  nil,
-		7:  nil,
-		8:  {"before"},
+		7:  {"before"},
+		8:  nil,
 		10: {"multi"},
-		11: nil, // later lines of a multi-line statement
-		12: nil,
-		19: {"a", "b"},
+		11: nil,
+		17: {"a"},
+		18: {"b"},
+		19: nil,
 	} {
 		// Any position on the line will do: use the line's last column.
 		pos := tf.LineStart(line)
@@ -548,7 +548,7 @@ var V int
 
 	// Filtering keeps the line index consistent.
 	out := in.Filter(nil, "other")
-	if got := out.ForLine(tf.LineStart(4)); got != nil {
+	if got := out.ForLine(tf.LineStart(3)); got != nil {
 		t.Errorf("filtered: got %v, want nil", got)
 	}
 }

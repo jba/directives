@@ -40,7 +40,7 @@ type Inspector struct {
 	files      []*ast.File
 	directives map[ast.Node][]ast.Directive
 	lines      map[lineKey][]ast.Directive // see ForLine
-	decls      []Decl // passed to New
+	decls      []Decl                      // passed to New
 }
 
 // A Decl declares that directives with Prefix (as their tool) are meant
@@ -92,16 +92,9 @@ func (in *Inspector) ForNode(n ast.Node) []ast.Directive {
 	return in.directives[n]
 }
 
-// ForLine returns the directives that apply to the line containing pos,
-// in source order. A directive applies to the line on which the node it
-// is associated with begins. So a directive in a comment on the line
-// before a statement, or in a trailing comment on the statement's
-// first line, applies to the statement's first line.
+// ForLine returns the directives on the line containing pos: those whose
+// position (Slash) is on that line, in source order.
 // The caller must not modify the result.
-//
-// ForLine is useful for directives that suppress or adjust diagnostics,
-// whose positions need not be those of the nodes the directives are
-// associated with.
 func (in *Inspector) ForLine(pos token.Pos) []ast.Directive {
 	if tf := in.fset.File(pos); tf != nil {
 		return in.lines[lineKey{tf, tf.Line(pos)}]
@@ -118,16 +111,17 @@ type lineKey struct {
 // indexLines builds in.lines from in.directives.
 func (in *Inspector) indexLines() {
 	in.lines = make(map[lineKey][]ast.Directive)
-	for node, ds := range in.directives {
-		tf := in.fset.File(node.Pos())
-		if tf == nil {
-			continue
+	for _, ds := range in.directives {
+		for _, d := range ds {
+			tf := in.fset.File(d.Slash)
+			if tf == nil {
+				continue
+			}
+			k := lineKey{tf, tf.Line(d.Slash)}
+			in.lines[k] = append(in.lines[k], d)
 		}
-		k := lineKey{tf, tf.Line(node.Pos())}
-		in.lines[k] = append(in.lines[k], ds...)
 	}
-	// Nodes beginning on the same line (such as a statement and an
-	// expression within it) were visited in map order.
+	// A line may have directives of several nodes, visited in map order.
 	for _, ds := range in.lines {
 		slices.SortStableFunc(ds, func(a, b ast.Directive) int { return cmp.Compare(a.Slash, b.Slash) })
 	}
