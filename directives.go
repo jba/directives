@@ -7,18 +7,27 @@ package directives
 import (
 	"go/ast"
 	"go/token"
+	"log"
+	"path/filepath"
 	"strings"
 	"unicode"
+
+	"golang.org/x/tools/go/analysis"
 )
 
 // An Inspector holds the directives of a set of files, grouped by the node
 // they apply to.
 type Inspector struct {
-	directives map[ast.Node][]ast.Directive
+	directives       map[ast.Node][]ast.Directive
+	goDirectiveDecls []Decl // declarations of the package's go.directives file
 }
 
-// New returns an Inspector for the directives of all tools in files,
-// which must have been parsed with [parser.ParseComments] using fset.
+// New returns an Inspector for the directives of all tools in the
+// files of pass, which must have been parsed with [parser.ParseComments].
+//
+// If pass.OtherFiles contains a file named go.directives, New reads it
+// with pass.ReadFile and parses its declarations (see [Decl]).
+// For now, errors reading or parsing it are logged.
 //
 // Directives are associated with nodes as comments are by [ast.NewCommentMap].
 // Within each node's list, directives are in source order.
@@ -28,10 +37,10 @@ type Inspector struct {
 // alone, "//tool: name" and "//tool:Name" are malformed. A malformed
 // directive is included as a Directive with an empty Name, whose Args holds
 // the text following the colon, without leading or trailing space.
-func New(fset *token.FileSet, files []*ast.File) *Inspector {
+func New(pass *analysis.Pass) *Inspector {
 	m := make(map[ast.Node][]ast.Directive)
-	for _, f := range files {
-		for node, groups := range ast.NewCommentMap(fset, f, f.Comments) {
+	for _, f := range pass.Files {
+		for node, groups := range ast.NewCommentMap(pass.Fset, f, f.Comments) {
 			for _, g := range groups {
 				for _, c := range g.List {
 					d, ok := ast.ParseDirective(c.Slash, c.Text)
@@ -45,7 +54,24 @@ func New(fset *token.FileSet, files []*ast.File) *Inspector {
 			}
 		}
 	}
-	return &Inspector{directives: m}
+	in := &Inspector{directives: m}
+	for _, file := range pass.OtherFiles {
+		if filepath.Base(file) != DirectivesFile {
+			continue
+		}
+		data, err := pass.ReadFile(file)
+		if err != nil {
+			log.Print(err)
+			break
+		}
+		decls, err := parseDirectiveDecls(file, data)
+		if err != nil {
+			log.Print(err)
+		}
+		in.goDirectiveDecls = decls
+		break
+	}
+	return in
 }
 
 // Directives returns the directives associated with n, in source order.
@@ -75,6 +101,9 @@ func parseMalformedDirective(pos token.Pos, c string) (ast.Directive, bool) {
 // validTool reports whether tool is a valid directive tool name.
 // (It is the same rule as ast.ParseDirective's.)
 func validTool(tool string) bool {
+	if tool == "" {
+		return false
+	}
 	for i := range len(tool) {
 		if b := tool[i]; !('a' <= b && b <= 'z' || '0' <= b && b <= '9') {
 			return false

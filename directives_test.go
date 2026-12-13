@@ -5,10 +5,33 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"os"
 	"slices"
 	"strings"
 	"testing"
+
+	"golang.org/x/tools/go/analysis"
 )
+
+// newPass returns a Pass with the given files. Its OtherFiles are the keys
+// of other, whose values are the files' contents for Pass.ReadFile.
+func newPass(fset *token.FileSet, files []*ast.File, other map[string]string) *analysis.Pass {
+	pass := &analysis.Pass{
+		Fset:  fset,
+		Files: files,
+		ReadFile: func(name string) ([]byte, error) {
+			if data, ok := other[name]; ok {
+				return []byte(data), nil
+			}
+			return nil, os.ErrNotExist
+		},
+	}
+	for name := range other {
+		pass.OtherFiles = append(pass.OtherFiles, name)
+	}
+	slices.Sort(pass.OtherFiles)
+	return pass
+}
 
 const srcA = `//chk:pkg on package
 package p
@@ -61,7 +84,7 @@ func TestNew(t *testing.T) {
 		}
 		files = append(files, f)
 	}
-	in := New(fset, files)
+	in := New(newPass(fset, files, nil))
 
 	// Describe each node with directives as "line:Type" and its directives.
 	var got []string
@@ -105,7 +128,7 @@ func TestMalformedPositions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ds := New(fset, []*ast.File{f}).Directives(f.Decls[0])
+	ds := New(newPass(fset, []*ast.File{f}, nil)).Directives(f.Decls[0])
 	if len(ds) != 1 {
 		t.Fatalf("got %d directives, want 1", len(ds))
 	}
