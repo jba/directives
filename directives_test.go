@@ -12,6 +12,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"golang.org/x/tools/go/analysis"
@@ -420,11 +421,11 @@ type T struct {
 	in := New(newPass(fset, []*ast.File{f}), nil)
 
 	var got []string
-	for node, d := range in.All() {
-		got = append(got, fmt.Sprintf("%T %s:%s", node, d.Tool, d.Name))
+	for d := range in.All() {
+		got = append(got, fmt.Sprintf("%s %s:%s", fset.Position(d.Slash), d.Tool, d.Name))
 	}
-	slices.Sort(got)
-	want := []string{"*ast.Field chk:x", "*ast.File chk:pkg", "*ast.FuncDecl chk:a1", "*ast.FuncDecl def:a2"}
+	// In position order.
+	want := []string{"a.go:1:1 chk:pkg", "a.go:4:1 chk:a1", "a.go:5:1 def:a2", "a.go:9:8 chk:x"}
 	if !slices.Equal(got, want) {
 		t.Errorf("got %v, want %v", got, want)
 	}
@@ -441,7 +442,7 @@ type T struct {
 
 	// Filtered.
 	got = nil
-	for _, d := range in.Filter(nil, "def").All() {
+	for d := range in.Filter(nil, "def").All() {
 		got = append(got, d.Tool+":"+d.Name)
 	}
 	if want := []string{"def:a2"}; !slices.Equal(got, want) {
@@ -467,18 +468,21 @@ func (f *dirFact) String() string { return f.S }
 
 func reporterRun(pass *analysis.Pass) (any, error) {
 	in := pass.ResultOf[Analyzer].(*Inspector).Filter(pass.Analyzer, "def")
-	for node, d := range in.All() {
+	ast.Inspect(pass.Files[0], func(n ast.Node) bool {
 		var id *ast.Ident
-		switch n := node.(type) {
+		switch n := n.(type) {
 		case *ast.FuncDecl:
 			id = n.Name
 		case *ast.Field:
 			id = n.Names[0]
 		default:
-			continue
+			return true
 		}
-		pass.ExportObjectFact(pass.TypesInfo.Defs[id], &dirFact{fmt.Sprintf("%s:%s(%s)", d.Tool, d.Name, d.Args)})
-	}
+		for _, d := range in.ForNode(n) {
+			pass.ExportObjectFact(pass.TypesInfo.Defs[id], &dirFact{fmt.Sprintf("%s:%s(%s)", d.Tool, d.Name, d.Args)})
+		}
+		return true
+	})
 	return nil, nil
 }
 
@@ -550,5 +554,72 @@ var V int
 	out := in.Filter(nil, "other")
 	if got := out.ForLine(tf.LineStart(3)); got != nil {
 		t.Errorf("filtered: got %v, want nil", got)
+	}
+}
+
+func TestForNodeConcurrentAndFiltered(t *testing.T) {
+	const src = `package p
+
+//chk:a
+//def:b
+func A() {}
+`
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "a.go", src, parser.ParseComments)
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := New(newPass(fset, []*ast.File{f}), nil)
+	fn := f.Decls[0]
+
+	// The first calls race to build the map.
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			if got := len(in.ForNode(fn)); got != 2 {
+				t.Errorf("got %d directives, want 2", got)
+			}
+		})
+	}
+	wg.Wait()
+
+	// A filtered Inspector associates only its own directives.
+	ds := in.Filter(nil, "def").ForNode(fn)
+	if len(ds) != 1 || ds[0].Name != "b" {
+		t.Errorf("filtered: got %v, want [def:b]", ds)
+	}
+}
+
+func TestForLineFiles(t *testing.T) {
+	// The last line has no newline, and the files are given out of
+	// position order.
+	fset := token.NewFileSet()
+	var files []*ast.File
+	for _, src := range []string{"package p\n\nvar X int //chk:x", "package p\n\nvar Y int //chk:y\n"} {
+		f, err := parser.ParseFile(fset, "", src, parser.ParseComments)
+		if err != nil {
+			t.Fatal(err)
+		}
+		files = append(files, f)
+	}
+	slices.Reverse(files)
+	in := New(newPass(fset, files), nil)
+
+	for _, f := range files {
+		ds := in.ForLine(f.Decls[0].Pos())
+		want := f.Decls[0].(*ast.GenDecl).Specs[0].(*ast.ValueSpec).Names[0].Name
+		if len(ds) != 1 || ds[0].Name != strings.ToLower(want) {
+			t.Errorf("%s: got %v", want, ds)
+		}
+		if ds := in.ForLine(f.Package); ds != nil {
+			t.Errorf("package line: got %v, want nil", ds)
+		}
+	}
+	var got []string
+	for d := range in.All() {
+		got = append(got, d.Name)
+	}
+	if want := []string{"x", "y"}; !slices.Equal(got, want) {
+		t.Errorf("All: got %v, want %v", got, want)
 	}
 }

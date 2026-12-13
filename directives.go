@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"unicode"
 
 	"golang.org/x/tools/go/analysis"
@@ -33,14 +34,15 @@ var Analyzer = &analysis.Analyzer{
 	ResultType: reflect.TypeFor[*Inspector](),
 }
 
-// An Inspector holds the directives of a set of files, grouped by the node
-// they apply to.
+// An Inspector holds the directives of a set of files.
 type Inspector struct {
-	fset       *token.FileSet
-	files      []*ast.File
-	directives map[ast.Node][]ast.Directive
-	lines      map[lineKey][]ast.Directive // see ForLine
-	decls      []Decl                      // passed to New
+	fset  *token.FileSet
+	files []*ast.File
+	dirs  []ast.Directive // sorted by position
+	decls []Decl          // passed to New
+
+	mu    sync.Mutex
+	nodes map[ast.Node][]ast.Directive // built by the first call to ForNode
 }
 
 // A Decl declares that directives with Prefix (as their tool) are meant
@@ -56,89 +58,220 @@ type Decl struct {
 // The decls are the initial prefix declarations used by [Inspector.Filter]
 // for every file. They may be nil.
 //
-// Directives are associated with nodes as comments are by [ast.NewCommentMap].
-// Within each node's list, directives are in source order.
-//
 // A line comment that begins with "//tool:", where tool is a valid tool name,
 // but that is not a valid directive, is malformed. For example, "//tool:"
 // alone, "//tool: name" and "//tool:Name" are malformed. A malformed
 // directive is included as a Directive with an empty Name, whose Args holds
 // the text following the colon, without leading or trailing space.
 func New(pass *analysis.Pass, decls []Decl) *Inspector {
-	m := make(map[ast.Node][]ast.Directive)
+	var dirs []ast.Directive
 	for _, f := range pass.Files {
-		for node, groups := range ast.NewCommentMap(pass.Fset, f, f.Comments) {
+		for _, g := range f.Comments {
+			for _, c := range g.List {
+				d, ok := ast.ParseDirective(c.Slash, c.Text)
+				if !ok {
+					d, ok = parseMalformedDirective(c.Slash, c.Text)
+				}
+				if ok {
+					dirs = append(dirs, d)
+				}
+			}
+		}
+	}
+	// Each file's comments are in order, but the files need not be.
+	slices.SortFunc(dirs, byPos)
+	return &Inspector{fset: pass.Fset, files: pass.Files, dirs: dirs, decls: slices.Clone(decls)}
+}
+
+func byPos(a, b ast.Directive) int { return cmp.Compare(a.Slash, b.Slash) }
+
+// ForNode returns the directives associated with n, in source order.
+// Directives are associated with nodes as comments are by [ast.NewCommentMap].
+// The caller must not modify the result.
+//
+// The first call to ForNode builds the association for all of in's files.
+func (in *Inspector) ForNode(n ast.Node) []ast.Directive {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	if in.nodes == nil {
+		in.nodes = in.associate()
+	}
+	return in.nodes[n]
+}
+
+// associate returns a map from each node to its directives in in.dirs.
+func (in *Inspector) associate() map[ast.Node][]ast.Directive {
+	m := make(map[ast.Node][]ast.Directive)
+	if len(in.dirs) == 0 {
+		return m
+	}
+	bySlash := make(map[token.Pos]ast.Directive, len(in.dirs))
+	for _, d := range in.dirs {
+		bySlash[d.Slash] = d
+	}
+	for _, f := range in.files {
+		for node, groups := range ast.NewCommentMap(in.fset, f, f.Comments) {
 			for _, g := range groups {
 				for _, c := range g.List {
-					d, ok := ast.ParseDirective(c.Slash, c.Text)
-					if !ok {
-						d, ok = parseMalformedDirective(c.Slash, c.Text)
-					}
-					if ok {
+					if d, ok := bySlash[c.Slash]; ok {
 						m[node] = append(m[node], d)
 					}
 				}
 			}
 		}
 	}
-	in := &Inspector{fset: pass.Fset, files: pass.Files, directives: m, decls: slices.Clone(decls)}
-	in.indexLines()
-	return in
-}
-
-// ForNode returns the directives associated with n, in source order.
-// The caller must not modify the result.
-func (in *Inspector) ForNode(n ast.Node) []ast.Directive {
-	return in.directives[n]
+	return m
 }
 
 // ForLine returns the directives on the line containing pos: those whose
 // position (Slash) is on that line, in source order.
 // The caller must not modify the result.
 func (in *Inspector) ForLine(pos token.Pos) []ast.Directive {
-	if tf := in.fset.File(pos); tf != nil {
-		return in.lines[lineKey{tf, tf.Line(pos)}]
+	tf := in.fset.File(pos)
+	if tf == nil {
+		return nil
 	}
-	return nil
+	line := tf.Line(pos)
+	start := tf.LineStart(line)
+	end := token.Pos(tf.Base() + tf.Size() + 1) // past the end of the file
+	if line < tf.LineCount() {
+		end = tf.LineStart(line + 1)
+	}
+	return in.between(start, end)
 }
 
-// A lineKey identifies a line of a file.
-type lineKey struct {
-	file *token.File
-	line int
+// between returns the directives d with start <= d.Slash < end.
+func (in *Inspector) between(start, end token.Pos) []ast.Directive {
+	i, _ := slices.BinarySearchFunc(in.dirs, start, func(d ast.Directive, p token.Pos) int { return cmp.Compare(d.Slash, p) })
+	j, _ := slices.BinarySearchFunc(in.dirs[i:], end, func(d ast.Directive, p token.Pos) int { return cmp.Compare(d.Slash, p) })
+	if j == 0 {
+		return nil
+	}
+	return in.dirs[i : i+j : i+j]
 }
 
-// indexLines builds in.lines from in.directives.
-func (in *Inspector) indexLines() {
-	in.lines = make(map[lineKey][]ast.Directive)
-	for _, ds := range in.directives {
-		for _, d := range ds {
-			tf := in.fset.File(d.Slash)
-			if tf == nil {
+// All returns an iterator over all the directives of in, in position order.
+func (in *Inspector) All() iter.Seq[ast.Directive] {
+	return slices.Values(in.dirs)
+}
+
+// Filter returns an Inspector holding the subset of in's directives that are
+// meant for analyzer a.
+//
+// A file declares the directive prefixes (tools) of an analyzer with
+// file-level directives of the form
+//
+//	//go:directive PREFIX PATH
+//
+// where PATH is the import path of the package declaring the analyzer
+// (see below). For each file, Filter selects a set of prefixes and keeps the
+// directives whose Tool is in the set:
+//
+//   - If the file has a //go:directive whose PATH matches a, the set is
+//     the PREFIXes of those lines.
+//   - Otherwise, if declarations passed to [New] have a Path that
+//     matches a, the set is their Prefixes.
+//   - Otherwise, the set is {defaultPrefix}.
+//
+// So the declarations passed to New are the initial set for every file,
+// overridden in a file by its //go:directive lines for a.
+//
+// If a is nil, the set is {defaultPrefix} for every file: //go:directive
+// lines and the declarations passed to New are ignored.
+//
+// It is an error to call Filter on an Inspector returned by Filter.
+//
+// A //go:directive is file-level if it precedes the package clause.
+// A //go:directive that does not have two arguments, or whose PREFIX is not a
+// valid tool name, is logged and ignored.
+//
+// The import path of a's package is determined by reflection, from the
+// symbol name of a.Run. If a.Run is defined in a different package from
+// the one a is declared in (for example, if a is constructed by a function
+// in another package), the result is that package's path.
+func (in *Inspector) Filter(a *analysis.Analyzer, defaultPrefix string) *Inspector {
+	out := &Inspector{fset: in.fset, files: in.files, decls: in.decls}
+	if a == nil {
+		for _, d := range in.dirs {
+			if d.Tool == defaultPrefix {
+				out.dirs = append(out.dirs, d)
+			}
+		}
+		return out
+	}
+	path := analyzerPkgPath(a)
+	// The prefixes declared to New.
+	initial := make(map[string]bool)
+	for _, d := range in.decls {
+		if path != "" && d.Path == path {
+			initial[d.Prefix] = true
+		}
+	}
+	for _, f := range in.files {
+		// The directives of f, and those before its package clause.
+		fdirs := in.between(f.FileStart, f.FileEnd+1)
+		ps := make(map[string]bool)
+		for _, d := range in.between(f.FileStart, f.Package) {
+			if d.Tool != "go" || d.Name != "directive" {
 				continue
 			}
-			k := lineKey{tf, tf.Line(d.Slash)}
-			in.lines[k] = append(in.lines[k], d)
+			args, err := d.ParseArgs()
+			if err != nil {
+				log.Printf("%s: invalid //go:directive: %v", in.fset.Position(d.Slash), err)
+				continue
+			}
+			if len(args) != 2 || !validTool(args[0].Arg) {
+				log.Printf("%s: invalid //go:directive: want //go:directive PREFIX PATH", in.fset.Position(d.Slash))
+				continue
+			}
+			if path != "" && args[1].Arg == path {
+				ps[args[0].Arg] = true
+			}
 		}
-	}
-	// A line may have directives of several nodes, visited in map order.
-	for _, ds := range in.lines {
-		slices.SortStableFunc(ds, func(a, b ast.Directive) int { return cmp.Compare(a.Slash, b.Slash) })
-	}
-}
-
-// All returns an iterator over all the directives of in, with the nodes they
-// are associated with, in unspecified order.
-func (in *Inspector) All() iter.Seq2[ast.Node, ast.Directive] {
-	return func(yield func(ast.Node, ast.Directive) bool) {
-		for node, ds := range in.directives {
-			for _, d := range ds {
-				if !yield(node, d) {
-					return
-				}
+		if len(ps) == 0 {
+			ps = initial
+		}
+		if len(ps) == 0 {
+			ps = map[string]bool{defaultPrefix: true}
+		}
+		for _, d := range fdirs {
+			if ps[d.Tool] {
+				out.dirs = append(out.dirs, d)
 			}
 		}
 	}
+	// The files need not be in position order.
+	slices.SortFunc(out.dirs, byPos)
+	return out
+}
+
+// analyzerPkgPath returns the import path of the package defining a.Run,
+// or "" if it cannot be determined.
+func analyzerPkgPath(a *analysis.Analyzer) string {
+	if a == nil || a.Run == nil {
+		return ""
+	}
+	fn := runtime.FuncForPC(reflect.ValueOf(a.Run).Pointer())
+	if fn == nil {
+		return ""
+	}
+	return funcPkgPath(fn.Name())
+}
+
+// funcPkgPath returns the package path part of a function's symbol name,
+// such as "example.com/a/b.run", "example.com/a/b.(*T).run", or
+// "example.com/a/b.init.func1".
+//
+// The package path ends at the first dot after the last slash. In symbol
+// names, dots in the last element of the package path are escaped as
+// "%2e" (for example, "gopkg.in/yaml%2ev3.f"), so this is unambiguous.
+func funcPkgPath(name string) string {
+	i := strings.LastIndexByte(name, '/') + 1
+	j := strings.IndexByte(name[i:], '.')
+	if j < 0 {
+		return ""
+	}
+	return name[:i] + strings.ReplaceAll(name[i:i+j], "%2e", ".")
 }
 
 // parseMalformedDirective reports whether c, which is not a valid
@@ -171,153 +304,4 @@ func validTool(tool string) bool {
 		}
 	}
 	return true
-}
-
-// Filter returns an Inspector holding the subset of in's directives that are
-// meant for analyzer a.
-//
-// A file declares the directive prefixes (tools) of an analyzer with
-// file-level directives of the form
-//
-//	//go:directive PREFIX PATH
-//
-// where PATH is the import path of the package declaring the analyzer
-// (see below). For each file, Filter selects a set of prefixes and keeps the
-// directives whose Tool is in the set:
-//
-//   - If the file has a //go:directive whose PATH matches a, the set is
-//     the PREFIXes of those lines.
-//   - Otherwise, if declarations passed to [New] have a Path that
-//     matches a, the set is their Prefixes.
-//   - Otherwise, the set is {defaultPrefix}.
-//
-// So the declarations passed to New are the initial set for every file,
-// overridden in a file by its //go:directive lines for a.
-//
-// If a is nil, the set is {defaultPrefix} for every file: //go:directive
-// lines and the declarations passed to New are ignored.
-//
-// It is an error to call Filter on an Inspector returned by Filter.
-//
-// A //go:directive is file-level if it is associated with the *ast.File
-// (see [ast.NewCommentMap]), as is a comment before the package clause.
-// A //go:directive that does not have two arguments, or whose PREFIX is not a
-// valid tool name, is logged and ignored.
-//
-// The import path of a's package is determined by reflection, from the
-// symbol name of a.Run. If a.Run is defined in a different package from
-// the one a is declared in (for example, if a is constructed by a function
-// in another package), the result is that package's path.
-func (in *Inspector) Filter(a *analysis.Analyzer, defaultPrefix string) *Inspector {
-	out := &Inspector{
-		fset:       in.fset,
-		files:      in.files,
-		directives: make(map[ast.Node][]ast.Directive),
-		decls:      in.decls,
-	}
-	if a == nil {
-		keep := map[string]bool{defaultPrefix: true}
-		for node, ds := range in.directives {
-			out.add(node, ds, keep)
-		}
-		out.indexLines()
-		return out
-	}
-	path := analyzerPkgPath(a)
-	// The prefixes declared to New.
-	initial := make(map[string]bool)
-	for _, d := range in.decls {
-		if path != "" && d.Path == path {
-			initial[d.Prefix] = true
-		}
-	}
-	// The prefixes selected for each file.
-	prefixes := make(map[*ast.File]map[string]bool)
-	for _, f := range in.files {
-		ps := make(map[string]bool)
-		for _, d := range in.directives[f] {
-			if d.Tool != "go" || d.Name != "directive" {
-				continue
-			}
-			args, err := d.ParseArgs()
-			if err != nil {
-				log.Printf("%s: invalid //go:directive: %v", in.fset.Position(d.Slash), err)
-				continue
-			}
-			if len(args) != 2 || !validTool(args[0].Arg) {
-				log.Printf("%s: invalid //go:directive: want //go:directive PREFIX PATH", in.fset.Position(d.Slash))
-				continue
-			}
-			if path != "" && args[1].Arg == path {
-				ps[args[0].Arg] = true
-			}
-		}
-		if len(ps) == 0 {
-			ps = initial
-		}
-		if len(ps) == 0 {
-			ps = map[string]bool{defaultPrefix: true}
-		}
-		prefixes[f] = ps
-	}
-	for node, ds := range in.directives {
-		out.add(node, ds, prefixes[in.fileOf(node)])
-	}
-	out.indexLines()
-	return out
-}
-
-// add records the directives of ds whose Tool is in keep as those of node.
-func (in *Inspector) add(node ast.Node, ds []ast.Directive, keep map[string]bool) {
-	var kept []ast.Directive
-	for _, d := range ds {
-		if keep[d.Tool] {
-			kept = append(kept, d)
-		}
-	}
-	if kept != nil {
-		in.directives[node] = kept
-	}
-}
-
-// fileOf returns the file of in containing n, or nil.
-func (in *Inspector) fileOf(n ast.Node) *ast.File {
-	if f, ok := n.(*ast.File); ok {
-		return f
-	}
-	for _, f := range in.files {
-		if f.FileStart <= n.Pos() && n.Pos() <= f.FileEnd {
-			return f
-		}
-	}
-	return nil
-}
-
-// analyzerPkgPath returns the import path of the package defining a.Run,
-// or "" if it cannot be determined.
-func analyzerPkgPath(a *analysis.Analyzer) string {
-	if a == nil || a.Run == nil {
-		return ""
-	}
-	fn := runtime.FuncForPC(reflect.ValueOf(a.Run).Pointer())
-	if fn == nil {
-		return ""
-	}
-	return funcPkgPath(fn.Name())
-}
-
-// funcPkgPath returns the package path part of a function's symbol name,
-// such as "example.com/a/b.run", "example.com/a/b.(*T).run", or
-// "example.com/a/b.init.func1".
-//
-// The package path ends at the first dot after the last slash. In symbol
-// names, dots in the last element of the package path are escaped as
-// "%2e" (for example, "gopkg.in/yaml%2ev3.f"), so this is unambiguous.
-func funcPkgPath(name string) string {
-	i := strings.LastIndexByte(name, '/') + 1
-	j := strings.IndexByte(name[i:], '.')
-	if j < 0 {
-		return ""
-	}
-	return name[:i] + strings.ReplaceAll(name[i:i+j], "%2e", ".")
 }
