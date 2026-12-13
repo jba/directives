@@ -5,6 +5,7 @@
 package directives
 
 import (
+	"cmp"
 	"go/ast"
 	"go/token"
 	"iter"
@@ -38,6 +39,7 @@ type Inspector struct {
 	fset       *token.FileSet
 	files      []*ast.File
 	directives map[ast.Node][]ast.Directive
+	lines      map[lineKey][]ast.Directive // see ForLine
 	decls      []Decl // passed to New
 }
 
@@ -79,13 +81,56 @@ func New(pass *analysis.Pass, decls []Decl) *Inspector {
 			}
 		}
 	}
-	return &Inspector{fset: pass.Fset, files: pass.Files, directives: m, decls: slices.Clone(decls)}
+	in := &Inspector{fset: pass.Fset, files: pass.Files, directives: m, decls: slices.Clone(decls)}
+	in.indexLines()
+	return in
 }
 
-// Directives returns the directives associated with n, in source order.
+// ForNode returns the directives associated with n, in source order.
 // The caller must not modify the result.
-func (in *Inspector) Directives(n ast.Node) []ast.Directive {
+func (in *Inspector) ForNode(n ast.Node) []ast.Directive {
 	return in.directives[n]
+}
+
+// ForLine returns the directives that apply to the line containing pos,
+// in source order. A directive applies to the line on which the node it
+// is associated with begins. So a directive in a comment on the line
+// before a statement, or in a trailing comment on the statement's
+// first line, applies to the statement's first line.
+// The caller must not modify the result.
+//
+// ForLine is useful for directives that suppress or adjust diagnostics,
+// whose positions need not be those of the nodes the directives are
+// associated with.
+func (in *Inspector) ForLine(pos token.Pos) []ast.Directive {
+	if tf := in.fset.File(pos); tf != nil {
+		return in.lines[lineKey{tf, tf.Line(pos)}]
+	}
+	return nil
+}
+
+// A lineKey identifies a line of a file.
+type lineKey struct {
+	file *token.File
+	line int
+}
+
+// indexLines builds in.lines from in.directives.
+func (in *Inspector) indexLines() {
+	in.lines = make(map[lineKey][]ast.Directive)
+	for node, ds := range in.directives {
+		tf := in.fset.File(node.Pos())
+		if tf == nil {
+			continue
+		}
+		k := lineKey{tf, tf.Line(node.Pos())}
+		in.lines[k] = append(in.lines[k], ds...)
+	}
+	// Nodes beginning on the same line (such as a statement and an
+	// expression within it) were visited in map order.
+	for _, ds := range in.lines {
+		slices.SortStableFunc(ds, func(a, b ast.Directive) int { return cmp.Compare(a.Slash, b.Slash) })
+	}
 }
 
 // All returns an iterator over all the directives of in, with the nodes they
@@ -181,6 +226,7 @@ func (in *Inspector) Filter(a *analysis.Analyzer, defaultPrefix string) *Inspect
 		for node, ds := range in.directives {
 			out.add(node, ds, keep)
 		}
+		out.indexLines()
 		return out
 	}
 	path := analyzerPkgPath(a)
@@ -223,6 +269,7 @@ func (in *Inspector) Filter(a *analysis.Analyzer, defaultPrefix string) *Inspect
 	for node, ds := range in.directives {
 		out.add(node, ds, prefixes[in.fileOf(node)])
 	}
+	out.indexLines()
 	return out
 }
 

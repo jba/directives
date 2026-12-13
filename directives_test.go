@@ -84,7 +84,7 @@ func TestNew(t *testing.T) {
 			if n == nil {
 				return false
 			}
-			ds := in.Directives(n)
+			ds := in.ForNode(n)
 			if len(ds) == 0 {
 				return true
 			}
@@ -119,7 +119,7 @@ func TestMalformedPositions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ds := New(newPass(fset, []*ast.File{f}), nil).Directives(f.Decls[0])
+	ds := New(newPass(fset, []*ast.File{f}), nil).ForNode(f.Decls[0])
 	if len(ds) != 1 {
 		t.Fatalf("got %d directives, want 1", len(ds))
 	}
@@ -285,7 +285,7 @@ func describe(fset *token.FileSet, files []*ast.File, in *Inspector) []string {
 			if n == nil {
 				return false
 			}
-			if ds := in.Directives(n); len(ds) > 0 {
+			if ds := in.ForNode(n); len(ds) > 0 {
 				var strs []string
 				for _, d := range ds {
 					strs = append(strs, fmt.Sprintf("%s:%s(%s)", d.Tool, d.Name, d.Args))
@@ -484,4 +484,71 @@ func reporterRun(pass *analysis.Pass) (any, error) {
 
 func TestAnalyzer(t *testing.T) {
 	analysistest.Run(t, analysistest.TestData(), reporter, "a")
+}
+
+func TestForLine(t *testing.T) {
+	const src = `package p
+
+//chk:above
+func F() { //chk:trailing
+	x := 1 //chk:stmt
+	_ = x
+	//chk:before
+	if x > 0 {
+	}
+	y := []int{ //chk:multi
+		1,
+		2,
+	}
+	_ = y
+}
+
+//chk:a
+//chk:b
+var V int
+`
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "a.go", src, parser.ParseComments)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tf := fset.File(f.Pos())
+	in := New(newPass(fset, []*ast.File{f}), nil)
+
+	for line, want := range map[int][]string{
+		1:  nil,
+		2:  nil,
+		3:  nil,                  // the directive's own line
+		4:  {"above"},            // F begins here
+		5:  {"trailing", "stmt"}, // //chk:trailing attaches to the first statement
+		6:  nil,
+		7:  nil,
+		8:  {"before"},
+		10: {"multi"},
+		11: nil, // later lines of a multi-line statement
+		12: nil,
+		19: {"a", "b"},
+	} {
+		// Any position on the line will do: use the line's last column.
+		pos := tf.LineStart(line)
+		if line < tf.LineCount() {
+			pos = tf.LineStart(line+1) - 1
+		}
+		var got []string
+		for _, d := range in.ForLine(pos) {
+			got = append(got, d.Name)
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("line %d: got %v, want %v", line, got, want)
+		}
+	}
+	if got := in.ForLine(token.NoPos); got != nil {
+		t.Errorf("NoPos: got %v, want nil", got)
+	}
+
+	// Filtering keeps the line index consistent.
+	out := in.Filter(nil, "other")
+	if got := out.ForLine(tf.LineStart(4)); got != nil {
+		t.Errorf("filtered: got %v, want nil", got)
+	}
 }
