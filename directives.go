@@ -267,8 +267,9 @@ func (in *Inspector) All() iter.Seq[ast.Directive] {
 //
 // It is an error to call Filter on an Inspector returned by Filter.
 //
-// A //go:directive is file-level if it precedes the package clause.
-// Invalid //go:directive lines are ignored (see [New] and [Inspector.Errors]).
+// A //go:directive must precede the package clause. One that does not, or
+// that does not have the form above, has no effect on the selection; [New]
+// records it as an error (see [Inspector.Errors]).
 //
 // The import path of a's package is determined by reflection, from the
 // symbol name of a.Run. If a.Run is defined in a different package from
@@ -331,8 +332,8 @@ func (in *Inspector) Filter(a *analysis.Analyzer, defaultPrefix string) *Inspect
 	return out
 }
 
-// ParseExpr parses arg, an argument of d, as a Go expression. If arg is
-// empty, ParseExpr parses all of d.Args.
+// ParseExpr parses arg, an argument of d, as a Go expression.
+// To parse all the arguments as one expression, pass d.Args.
 //
 // The positions in the result are those of the source: arg must appear in
 // d.Args, and its first occurrence is the one parsed. (So an argument
@@ -342,16 +343,11 @@ func (in *Inspector) Filter(a *analysis.Analyzer, defaultPrefix string) *Inspect
 //
 // If arg cannot be found or parsed, the error is a *ParseError.
 func ParseExpr(d ast.Directive, arg string) (ast.Expr, error) {
-	pos := d.ArgsPos
-	if arg == "" {
-		arg = d.Args
-	} else {
-		i := strings.Index(d.Args, arg)
-		if i < 0 {
-			return nil, &ParseError{d.ArgsPos, fmt.Sprintf("argument %q not found in directive", arg)}
-		}
-		pos += token.Pos(i)
+	i := strings.Index(d.Args, arg)
+	if i < 0 {
+		return nil, &ParseError{d.ArgsPos, fmt.Sprintf("argument %q not found in directive", arg)}
 	}
+	pos := d.ArgsPos + token.Pos(i)
 	if pos < 2 {
 		return nil, &ParseError{pos, "directive has no position"}
 	}

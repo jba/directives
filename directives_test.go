@@ -707,11 +707,11 @@ func F() {}
 		want    string // expression and position of its first and last identifiers
 		wantErr string // error and its position
 	}{
-		{ds[0], "", "x > lim && y != nil a.go:3:15 a.go:3:31", ""},
-		{ds[1], "", "", "a.go:4:18: expected 'EOF', found b"},
+		{ds[0], ds[0].Args, "x > lim && y != nil a.go:3:15 a.go:3:31", ""},
+		{ds[1], ds[1].Args, "", "a.go:4:18: expected 'EOF', found b"},
 		{ds[1], "a.mu", "a.mu a.go:4:13 a.go:4:15", ""},
 		{ds[1], "b.mu", "b.mu a.go:4:18 a.go:4:20", ""},
-		{ds[2], "", "", "a.go:5:19: expected operand, found ')'"},
+		{ds[2], ds[2].Args, "", "a.go:5:19: expected operand, found ')'"},
 		{ds[3], "a.mu", "a.mu a.go:6:14 a.go:6:16", ""},
 		{ds[3], "c.mu", "", `a.go:6:13: argument "c.mu" not found in directive`},
 	} {
@@ -824,7 +824,7 @@ func TestCheckExpr(t *testing.T) {
 			if d.Tool != "dbc" {
 				continue
 			}
-			e, err := ParseExpr(d, "")
+			e, err := ParseExpr(d, d.Args)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -865,7 +865,7 @@ func TestCheckExpr(t *testing.T) {
 		return lit == nil
 	})
 	d := in.ForLine(lit.Pos())[0]
-	e, err := ParseExpr(d, "")
+	e, err := ParseExpr(d, d.Args)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -889,7 +889,7 @@ func TestCheckFieldExpr(t *testing.T) {
 		}
 		for _, field := range st.Fields.List {
 			for _, d := range in.ForNode(field) {
-				e, err := ParseExpr(d, "")
+				e, err := ParseExpr(d, d.Args)
 				if err != nil {
 					t.Fatal(err)
 				}
