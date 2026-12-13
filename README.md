@@ -5,8 +5,8 @@ comments, as defined by [`go/ast.ParseDirective`](https://pkg.go.dev/go/ast#Pars
 in Go source files.
 
 ```go
-in := directives.New(fset, files)
-for _, d := range in.Directives(funcDecl) { ... }
+in := directives.New(pass, nil)
+for _, d := range in.ForNode(funcDecl) { ... }
 ```
 
 Directives are associated with AST nodes as comments are by `ast.NewCommentMap`.
