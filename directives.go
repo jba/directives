@@ -18,6 +18,21 @@ import (
 	"golang.org/x/tools/go/analysis"
 )
 
+// Analyzer builds an [Inspector] for the directives of a package.
+// Its result is of type *Inspector.
+//
+// The result is shared by all analyzers that require Analyzer, so they
+// must not modify it: in particular, they must not call AddPrefix on it.
+// To select its own directives, an analyzer calls [Inspector.Filter],
+// which returns a new Inspector.
+var Analyzer = &analysis.Analyzer{
+	Name:       "directives",
+	Doc:        "build an Inspector for the directives of a package",
+	URL:        "https://pkg.go.dev/github.com/jba/directives",
+	Run:        func(pass *analysis.Pass) (any, error) { return New(pass), nil },
+	ResultType: reflect.TypeFor[*Inspector](),
+}
+
 // An Inspector holds the directives of a set of files, grouped by the node
 // they apply to.
 type Inspector struct {

@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	"golang.org/x/tools/go/analysis"
+	"golang.org/x/tools/go/analysis/analysistest"
 	"golang.org/x/tools/go/analysis/passes/inspect"
 )
 
@@ -447,4 +448,41 @@ type T struct {
 	if want := []string{"def:a2"}; !slices.Equal(got, want) {
 		t.Errorf("filtered: got %v, want %v", got, want)
 	}
+}
+
+// reporter reports, as a fact on each declared object, the directives meant
+// for it, using Analyzer's result. Its Run is in this package, so the
+// //go:directive in testdata/src/a selects the chk prefix.
+var reporter = &analysis.Analyzer{
+	Name:      "reporter",
+	Doc:       "test",
+	Requires:  []*analysis.Analyzer{Analyzer},
+	Run:       reporterRun,
+	FactTypes: []analysis.Fact{(*dirFact)(nil)},
+}
+
+type dirFact struct{ S string }
+
+func (*dirFact) AFact()           {}
+func (f *dirFact) String() string { return f.S }
+
+func reporterRun(pass *analysis.Pass) (any, error) {
+	in := pass.ResultOf[Analyzer].(*Inspector).Filter(pass.Analyzer, "def")
+	for node, d := range in.All() {
+		var id *ast.Ident
+		switch n := node.(type) {
+		case *ast.FuncDecl:
+			id = n.Name
+		case *ast.Field:
+			id = n.Names[0]
+		default:
+			continue
+		}
+		pass.ExportObjectFact(pass.TypesInfo.Defs[id], &dirFact{fmt.Sprintf("%s:%s(%s)", d.Tool, d.Name, d.Args)})
+	}
+	return nil, nil
+}
+
+func TestAnalyzer(t *testing.T) {
+	analysistest.Run(t, analysistest.TestData(), reporter, "a")
 }
