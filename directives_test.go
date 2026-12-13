@@ -75,7 +75,7 @@ func TestNew(t *testing.T) {
 		}
 		files = append(files, f)
 	}
-	in := New(newPass(fset, files))
+	in := New(newPass(fset, files), nil)
 
 	// Describe each node with directives as "line:Type" and its directives.
 	var got []string
@@ -119,7 +119,7 @@ func TestMalformedPositions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ds := New(newPass(fset, []*ast.File{f})).Directives(f.Decls[0])
+	ds := New(newPass(fset, []*ast.File{f}), nil).Directives(f.Decls[0])
 	if len(ds) != 1 {
 		t.Fatalf("got %d directives, want 1", len(ds))
 	}
@@ -232,7 +232,7 @@ var W int
 		}
 		astFiles = append(astFiles, f)
 	}
-	in := New(newPass(fset, astFiles))
+	in := New(newPass(fset, astFiles), nil)
 
 	var logbuf bytes.Buffer
 	log.SetOutput(&logbuf)
@@ -298,9 +298,9 @@ func describe(fset *token.FileSet, files []*ast.File, in *Inspector) []string {
 	return got
 }
 
-func TestAddPrefix(t *testing.T) {
+func TestDecls(t *testing.T) {
 	files := map[string]string{
-		// No //go:directive: the AddPrefix pairs apply.
+		// No //go:directive: the decls apply.
 		"a.go": `package p
 
 //ini:a1
@@ -338,8 +338,6 @@ func C() {}
 		}
 		astFiles = append(astFiles, f)
 	}
-	in := New(newPass(fset, astFiles))
-
 	check := func(name string, in *Inspector, want []string) {
 		t.Helper()
 		got := describe(fset, astFiles, in.Filter(testAnalyzer, "def"))
@@ -348,16 +346,18 @@ func C() {}
 		}
 	}
 
-	// Without AddPrefix, the default applies where there is no override.
-	check("no AddPrefix", in, []string{
+	// Without decls, the default applies where there is no override.
+	check("no decls", New(newPass(fset, astFiles), nil), []string{
 		"a.go:7:1 *ast.FuncDecl def:a3()",
 		"b.go:8:1 *ast.FuncDecl own:b2()",
 	})
 
-	in.AddPrefix("ini", thisPath)
-	in.AddPrefix("two", thisPath)
-	in.AddPrefix("zzz", "example.com/other") // for another analyzer
-	check("AddPrefix", in, []string{
+	decls := []Decl{
+		{"ini", thisPath},
+		{"two", thisPath},
+		{"zzz", "example.com/other"}, // for another analyzer
+	}
+	check("decls", New(newPass(fset, astFiles), decls), []string{
 		"a.go:7:1 *ast.FuncDecl ini:a1() two:a2()",
 		"b.go:8:1 *ast.FuncDecl own:b2()",
 		"c.go:7:1 *ast.FuncDecl ini:c1()",
@@ -381,10 +381,9 @@ func A() {}
 	if err != nil {
 		t.Fatal(err)
 	}
-	in := New(newPass(fset, []*ast.File{f}))
-	in.AddPrefix("ini", thisPath)
+	in := New(newPass(fset, []*ast.File{f}), []Decl{{"ini", thisPath}})
 
-	// //go:directive lines and AddPrefix pairs are ignored, and the invalid
+	// //go:directive lines and decls are ignored, and the invalid
 	// //go:directive is not even examined (so not logged).
 	var logbuf bytes.Buffer
 	log.SetOutput(&logbuf)
@@ -418,7 +417,7 @@ type T struct {
 	if err != nil {
 		t.Fatal(err)
 	}
-	in := New(newPass(fset, []*ast.File{f}))
+	in := New(newPass(fset, []*ast.File{f}), nil)
 
 	var got []string
 	for node, d := range in.All() {
