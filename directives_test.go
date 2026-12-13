@@ -1,10 +1,12 @@
 package directives
 
 import (
+	"errors"
 	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"go/types"
 	"maps"
 	"slices"
 	"strings"
@@ -678,5 +680,65 @@ func TestForLineFiles(t *testing.T) {
 	}
 	if want := []string{"x", "y"}; !slices.Equal(got, want) {
 		t.Errorf("All: got %v, want %v", got, want)
+	}
+}
+
+func TestParseExpr(t *testing.T) {
+	const src = `package p
+
+//dbc:require x > lim && y != nil // trailing
+//chk:guard a.mu b.mu
+//dbc:require x > )
+//chk:guard "a.mu"
+func F() {}
+`
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "a.go", src, parser.ParseComments)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ds := New(newPass(fset, []*ast.File{f}), nil).ForNode(f.Decls[0])
+	pos := func(p token.Pos) string { return fset.Position(p).String() }
+
+	for _, test := range []struct {
+		d       ast.Directive
+		arg     string
+		want    string // expression and position of its first and last identifiers
+		wantErr string // error and its position
+	}{
+		{ds[0], "", "x > lim && y != nil a.go:3:15 a.go:3:31", ""},
+		{ds[1], "", "", "a.go:4:18: expected 'EOF', found b"},
+		{ds[1], "a.mu", "a.mu a.go:4:13 a.go:4:15", ""},
+		{ds[1], "b.mu", "b.mu a.go:4:18 a.go:4:20", ""},
+		{ds[2], "", "", "a.go:5:19: expected operand, found ')'"},
+		{ds[3], "a.mu", "a.mu a.go:6:14 a.go:6:16", ""},
+		{ds[3], "c.mu", "", `a.go:6:13: argument "c.mu" not found in directive`},
+	} {
+		e, err := ParseExpr(test.d, test.arg)
+		if err != nil {
+			var perr *ParseError
+			if !errors.As(err, &perr) {
+				t.Fatalf("%q: error %v is not a *ParseError", test.arg, err)
+			}
+			if got := pos(perr.Pos) + ": " + perr.Msg; got != test.wantErr {
+				t.Errorf("%s %q: error %q, want %q", test.d.Args, test.arg, got, test.wantErr)
+			}
+			continue
+		}
+		if test.wantErr != "" {
+			t.Errorf("%s %q: got no error, want %q", test.d.Args, test.arg, test.wantErr)
+			continue
+		}
+		var ids []*ast.Ident
+		ast.Inspect(e, func(n ast.Node) bool {
+			if id, ok := n.(*ast.Ident); ok {
+				ids = append(ids, id)
+			}
+			return true
+		})
+		got := fmt.Sprintf("%s %s %s", types.ExprString(e), pos(ids[0].Pos()), pos(ids[len(ids)-1].Pos()))
+		if got != test.want {
+			t.Errorf("%s %q: got %q, want %q", test.d.Args, test.arg, got, test.want)
+		}
 	}
 }

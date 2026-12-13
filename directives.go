@@ -8,6 +8,8 @@ import (
 	"cmp"
 	"fmt"
 	"go/ast"
+	"go/parser"
+	"go/scanner"
 	"go/token"
 	"iter"
 	"reflect"
@@ -327,6 +329,53 @@ func (in *Inspector) Filter(a *analysis.Analyzer, defaultPrefix string) *Inspect
 	out.sortErrors()
 	return out
 }
+
+// ParseExpr parses arg, an argument of d, as a Go expression. If arg is
+// empty, ParseExpr parses all of d.Args.
+//
+// The positions in the result are those of the source: arg must appear in
+// d.Args, and its first occurrence is the one parsed. (So an argument
+// unquoted by [ast.Directive.ParseArgs] cannot be parsed if its quoted
+// form differs.) The result can be passed to [types.CheckExpr], whose
+// errors will then refer to the directive's comment.
+//
+// If arg cannot be found or parsed, the error is a *ParseError.
+func ParseExpr(d ast.Directive, arg string) (ast.Expr, error) {
+	pos := d.ArgsPos
+	if arg == "" {
+		arg = d.Args
+	} else {
+		i := strings.Index(d.Args, arg)
+		if i < 0 {
+			return nil, &ParseError{d.ArgsPos, fmt.Sprintf("argument %q not found in directive", arg)}
+		}
+		pos += token.Pos(i)
+	}
+	if pos < 2 {
+		return nil, &ParseError{pos, "directive has no position"}
+	}
+	// Parse in a FileSet whose next file begins at pos, so that the
+	// positions in the result are those in d's FileSet.
+	fset := token.NewFileSet()
+	fset.AddFile("", -1, int(pos)-2)
+	e, err := parser.ParseExprFrom(fset, "", arg, 0)
+	if err != nil {
+		perr := &ParseError{pos, err.Error()}
+		if list, ok := err.(scanner.ErrorList); ok && len(list) > 0 {
+			perr = &ParseError{pos + token.Pos(list[0].Pos.Offset), list[0].Msg}
+		}
+		return nil, perr
+	}
+	return e, nil
+}
+
+// A ParseError is an error returned by [ParseExpr].
+type ParseError struct {
+	Pos token.Pos // in the FileSet of the directive
+	Msg string
+}
+
+func (e *ParseError) Error() string { return e.Msg }
 
 // analyzerPkgPath returns the import path of the package defining a.Run,
 // or "" if it cannot be determined.
