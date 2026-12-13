@@ -11,6 +11,7 @@ import (
 	"go/parser"
 	"go/scanner"
 	"go/token"
+	"go/types"
 	"iter"
 	"reflect"
 	"runtime"
@@ -376,6 +377,173 @@ type ParseError struct {
 }
 
 func (e *ParseError) Error() string { return e.Msg }
+
+// CheckExpr type-checks expr, an expression in a directive associated with
+// node, in the scope that the directive's names refer to. It returns the
+// result of [types.CheckExpr], which records type information in info,
+// if it is not nil. The positions in expr should be those of the source,
+// as with [ParseExpr], so that errors refer to the directive.
+//
+// The scope depends on node:
+//
+//   - *ast.FuncDecl, *ast.FuncLit: the function body, which sees the type
+//     parameters, receiver, parameters and named results. It is an error
+//     if the function has no body.
+//   - *ast.ForStmt, *ast.RangeStmt, *ast.IfStmt, *ast.SwitchStmt,
+//     *ast.TypeSwitchStmt, *ast.SelectStmt: the body, which sees the
+//     variables declared in the statement's header.
+//   - *ast.BlockStmt: the block.
+//   - *ast.GenDecl, *ast.ValueSpec, *ast.DeclStmt, *ast.AssignStmt: the
+//     end of the declaration or statement, which sees the names it declares.
+//     An ungrouped *ast.GenDecl is treated as its single spec.
+//   - *ast.TypeSpec: for a generic type, its type parameters' scope;
+//     otherwise, the end of the declaration.
+//   - other statements: the beginning of the statement.
+//   - *ast.File: the file.
+//
+// For a struct field, use [CheckFieldExpr].
+func CheckExpr(pass *analysis.Pass, node ast.Node, expr ast.Expr, info *types.Info) error {
+	pos, err := scopePos(node)
+	if err != nil {
+		return err
+	}
+	return types.CheckExpr(pass.Fset, pass.Pkg, pos, expr, info)
+}
+
+// scopePos returns the position for CheckExpr to use for node.
+func scopePos(node ast.Node) (token.Pos, error) {
+	switch n := node.(type) {
+	case *ast.FuncDecl:
+		if n.Body == nil {
+			return token.NoPos, fmt.Errorf("function %s has no body", n.Name.Name)
+		}
+		return n.Body.Lbrace, nil
+	case *ast.FuncLit:
+		return n.Body.Lbrace, nil
+	case *ast.ForStmt:
+		return n.Body.Lbrace, nil
+	case *ast.RangeStmt:
+		return n.Body.Lbrace, nil
+	case *ast.IfStmt:
+		return n.Body.Lbrace, nil
+	case *ast.SwitchStmt:
+		return n.Body.Lbrace, nil
+	case *ast.TypeSwitchStmt:
+		return n.Body.Lbrace, nil
+	case *ast.SelectStmt:
+		return n.Body.Lbrace, nil
+	case *ast.BlockStmt:
+		return n.Lbrace, nil
+	case *ast.GenDecl:
+		if !n.Lparen.IsValid() && len(n.Specs) == 1 {
+			// Ungrouped: the directive applies to the spec.
+			return scopePos(n.Specs[0])
+		}
+		return n.End(), nil
+	case *ast.ValueSpec, *ast.DeclStmt, *ast.AssignStmt:
+		return n.End(), nil
+	case *ast.TypeSpec:
+		if n.TypeParams != nil {
+			return n.Type.Pos(), nil
+		}
+		return n.End(), nil
+	case ast.Stmt:
+		return n.Pos(), nil
+	case *ast.File:
+		return n.Name.Pos(), nil
+	case *ast.Field:
+		return token.NoPos, fmt.Errorf("CheckExpr: use CheckFieldExpr for a struct field")
+	}
+	return token.NoPos, fmt.Errorf("CheckExpr: unsupported node type %T", node)
+}
+
+// CheckFieldExpr type-checks expr, an expression in a directive associated
+// with a field of the struct type st, and returns the object that expr
+// denotes, if any.
+//
+// If expr is an identifier, or a selector expression x.f1.f2...fn where x
+// is an identifier, and x is the name of a field or method of st,
+// including promoted ones, then x and each selector are resolved as
+// field or method selections, as in a method of st (except that
+// unexported names of other packages are not accessible, as in Go).
+// The result is the object of the last name.
+// The resolved identifiers are recorded in info.Uses, if info is not nil;
+// no other type information is recorded.
+//
+// Otherwise, expr is checked with [types.CheckExpr] in the scope
+// enclosing st, recording type information in info, if it is not nil.
+// The result is the object denoted by expr, if it is an identifier or a
+// selector expression, and nil otherwise.
+//
+// The positions in expr should be those of the source, as with
+// [ParseExpr], so that errors refer to the directive.
+func CheckFieldExpr(pass *analysis.Pass, st *ast.StructType, expr ast.Expr, info *types.Info) (types.Object, error) {
+	styp := pass.TypesInfo.TypeOf(st)
+	if styp == nil {
+		return nil, fmt.Errorf("CheckFieldExpr: no type for struct")
+	}
+	// Collect the selector chain x.f1...fn, innermost first.
+	var chain []*ast.Ident
+	for e := expr; ; {
+		if sel, ok := e.(*ast.SelectorExpr); ok {
+			chain = append(chain, sel.Sel)
+			e = sel.X
+			continue
+		}
+		if id, ok := e.(*ast.Ident); ok {
+			chain = append(chain, id)
+			slices.Reverse(chain)
+		} else {
+			chain = nil
+		}
+		break
+	}
+	if chain != nil {
+		if obj, _, _ := types.LookupFieldOrMethod(styp, true, pass.Pkg, chain[0].Name); obj != nil {
+			return selectChain(pass, styp, chain, info)
+		}
+	}
+
+	// Not a field: check in the scope enclosing st.
+	if info == nil {
+		info = &types.Info{Uses: make(map[*ast.Ident]types.Object), Selections: make(map[*ast.SelectorExpr]*types.Selection)}
+	}
+	if err := types.CheckExpr(pass.Fset, pass.Pkg, st.Pos(), expr, info); err != nil {
+		return nil, err
+	}
+	switch e := ast.Unparen(expr).(type) {
+	case *ast.Ident:
+		return info.Uses[e], nil
+	case *ast.SelectorExpr:
+		if sel := info.Selections[e]; sel != nil {
+			return sel.Obj(), nil
+		}
+		return info.Uses[e.Sel], nil // qualified identifier
+	}
+	return nil, nil
+}
+
+// selectChain resolves the names of chain as successive selections,
+// starting from a value of type t.
+func selectChain(pass *analysis.Pass, t types.Type, chain []*ast.Ident, info *types.Info) (types.Object, error) {
+	var obj types.Object
+	for _, id := range chain {
+		var index []int
+		obj, index, _ = types.LookupFieldOrMethod(t, true, pass.Pkg, id.Name)
+		if obj == nil {
+			msg := fmt.Sprintf("%s undefined (type %s has no field or method %s)", id.Name, t, id.Name)
+			if index != nil {
+				msg = fmt.Sprintf("ambiguous selector %s", id.Name)
+			}
+			return nil, types.Error{Fset: pass.Fset, Pos: id.Pos(), Msg: msg}
+		}
+		if info != nil && info.Uses != nil {
+			info.Uses[id] = obj
+		}
+		t = obj.Type()
+	}
+	return obj, nil
+}
 
 // analyzerPkgPath returns the import path of the package defining a.Run,
 // or "" if it cannot be determined.

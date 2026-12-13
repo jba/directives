@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"go/ast"
+	"go/importer"
 	"go/parser"
 	"go/token"
 	"go/types"
@@ -740,5 +741,178 @@ func F() {}
 		if got != test.want {
 			t.Errorf("%s %q: got %q, want %q", test.d.Args, test.arg, got, test.want)
 		}
+	}
+}
+
+const checkSrc = `package p
+
+import "sync"
+
+var lim = 3
+
+//dbc:require x > lim && y != nil
+//dbc:ensure r >= 0
+//dbc:require nosuch > 0
+func F[T any](x int, y *T) (r int) {
+	//dbc:invariant i < x && v > 0
+	for i, v := range []int{1} {
+		_, _ = i, v
+	}
+	//dbc:pre z == 0
+	z := 0
+	//dbc:post z == 1
+	z++
+	_ = func(q string) {} //dbc:lit q != ""
+	return z
+}
+
+//dbc:none x
+func NoBody(x int)
+
+//dbc:tp len([]E{}) == 0
+type S[E any] []E
+
+type inner struct{ imu sync.Mutex }
+
+type T struct {
+	inner
+	mu sync.Mutex
+	//chk:guard mu
+	a int
+	//chk:guard imu
+	b int
+	//chk:guard global.mu
+	c int
+	//chk:guard mu.nosuch
+	d int
+	//chk:guard global
+	e int
+	//chk:guard sync.Mutex{}
+	f int
+}
+
+var global T
+`
+
+// checkPass type-checks checkSrc and returns a Pass for it.
+func checkPass(t *testing.T) (*analysis.Pass, *ast.File) {
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "a.go", checkSrc, parser.ParseComments)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info := &types.Info{Types: map[ast.Expr]types.TypeAndValue{}, Defs: map[*ast.Ident]types.Object{}, Uses: map[*ast.Ident]types.Object{}, Scopes: map[ast.Node]*types.Scope{}}
+	pkg, err := (&types.Config{Importer: importer.Default()}).Check("p", fset, []*ast.File{f}, info)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &analysis.Pass{Fset: fset, Files: []*ast.File{f}, Pkg: pkg, TypesInfo: info}, f
+}
+
+func TestCheckExpr(t *testing.T) {
+	pass, f := checkPass(t)
+	in := New(pass, nil)
+	var got []string
+	ast.Inspect(f, func(n ast.Node) bool {
+		if n == nil {
+			return false
+		}
+		if _, ok := n.(*ast.Field); ok {
+			return true
+		}
+		for _, d := range in.ForNode(n) {
+			if d.Tool != "dbc" {
+				continue
+			}
+			e, err := ParseExpr(d, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			info := &types.Info{Types: map[ast.Expr]types.TypeAndValue{}}
+			var res string
+			if err := CheckExpr(pass, n, e, info); err != nil {
+				res = err.Error()
+			} else {
+				res = "ok " + info.Types[e].Type.String()
+			}
+			got = append(got, fmt.Sprintf("%T %s: %s", n, d.Name, res))
+		}
+		return true
+	})
+	want := []string{
+		"*ast.FuncDecl require: ok untyped bool",
+		"*ast.FuncDecl ensure: ok untyped bool",
+		"*ast.FuncDecl require: a.go:9:15: undefined: nosuch",
+		"*ast.RangeStmt invariant: ok untyped bool",
+		"*ast.AssignStmt pre: ok untyped bool",
+		"*ast.IncDecStmt post: ok untyped bool",
+		// The comment map associates the directive with the statement,
+		// not the function literal. See below.
+		"*ast.AssignStmt lit: a.go:19:34: undefined: q",
+		"*ast.FuncDecl none: function NoBody has no body",
+		"*ast.GenDecl tp: ok untyped bool",
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("got:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+
+	// With the function literal itself, q is in scope.
+	var lit *ast.FuncLit
+	ast.Inspect(f, func(n ast.Node) bool {
+		if l, ok := n.(*ast.FuncLit); ok {
+			lit = l
+		}
+		return lit == nil
+	})
+	d := in.ForLine(lit.Pos())[0]
+	e, err := ParseExpr(d, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckExpr(pass, lit, e, nil); err != nil {
+		t.Errorf("FuncLit: %v", err)
+	}
+	// A struct field is not supported.
+	if err := CheckExpr(pass, &ast.Field{}, e, nil); err == nil {
+		t.Error("Field: got nil, want error")
+	}
+}
+
+func TestCheckFieldExpr(t *testing.T) {
+	pass, f := checkPass(t)
+	in := New(pass, nil)
+	var got []string
+	ast.Inspect(f, func(n ast.Node) bool {
+		st, ok := n.(*ast.StructType)
+		if !ok {
+			return true
+		}
+		for _, field := range st.Fields.List {
+			for _, d := range in.ForNode(field) {
+				e, err := ParseExpr(d, "")
+				if err != nil {
+					t.Fatal(err)
+				}
+				info := &types.Info{Uses: map[*ast.Ident]types.Object{}}
+				obj, err := CheckFieldExpr(pass, st, e, info)
+				res := fmt.Sprint(err)
+				if err == nil {
+					res = fmt.Sprintf("%v (%d uses)", obj, len(info.Uses))
+				}
+				got = append(got, fmt.Sprintf("%s %s: %s", field.Names[0], d.Args, res))
+			}
+		}
+		return true
+	})
+	want := []string{
+		"a mu: field mu sync.Mutex (1 uses)",
+		"b imu: field imu sync.Mutex (1 uses)",
+		"c global.mu: field mu sync.Mutex (2 uses)",
+		"d mu.nosuch: a.go:40:17: nosuch undefined (type sync.Mutex has no field or method nosuch)",
+		"e global: var p.global p.T (1 uses)",
+		"f sync.Mutex{}: <nil> (2 uses)",
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("got:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 	}
 }
