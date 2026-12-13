@@ -7,6 +7,7 @@ package directives
 import (
 	"go/ast"
 	"go/token"
+	"iter"
 	"log"
 	"reflect"
 	"runtime"
@@ -74,6 +75,20 @@ func New(pass *analysis.Pass) *Inspector {
 // The caller must not modify the result.
 func (in *Inspector) Directives(n ast.Node) []ast.Directive {
 	return in.directives[n]
+}
+
+// All returns an iterator over all the directives of in, with the nodes they
+// are associated with, in unspecified order.
+func (in *Inspector) All() iter.Seq2[ast.Node, ast.Directive] {
+	return func(yield func(ast.Node, ast.Directive) bool) {
+		for node, ds := range in.directives {
+			for _, d := range ds {
+				if !yield(node, d) {
+					return
+				}
+			}
+		}
+	}
 }
 
 // parseMalformedDirective reports whether c, which is not a valid

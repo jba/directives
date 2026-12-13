@@ -399,3 +399,52 @@ func A() {}
 		t.Errorf("unexpected log output: %q", logbuf.String())
 	}
 }
+
+func TestAll(t *testing.T) {
+	const src = `//chk:pkg
+package p
+
+//chk:a1
+//def:a2
+func A() {}
+
+type T struct {
+	X int //chk:x
+}
+`
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "a.go", src, parser.ParseComments)
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := New(newPass(fset, []*ast.File{f}))
+
+	var got []string
+	for node, d := range in.All() {
+		got = append(got, fmt.Sprintf("%T %s:%s", node, d.Tool, d.Name))
+	}
+	slices.Sort(got)
+	want := []string{"*ast.Field chk:x", "*ast.File chk:pkg", "*ast.FuncDecl chk:a1", "*ast.FuncDecl def:a2"}
+	if !slices.Equal(got, want) {
+		t.Errorf("got %v, want %v", got, want)
+	}
+
+	// Early exit.
+	n := 0
+	for range in.All() {
+		n++
+		break
+	}
+	if n != 1 {
+		t.Errorf("after break, n = %d, want 1", n)
+	}
+
+	// Filtered.
+	got = nil
+	for _, d := range in.Filter(nil, "def").All() {
+		got = append(got, d.Tool+":"+d.Name)
+	}
+	if want := []string{"def:a2"}; !slices.Equal(got, want) {
+		t.Errorf("filtered: got %v, want %v", got, want)
+	}
+}
