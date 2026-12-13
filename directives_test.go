@@ -362,3 +362,40 @@ func C() {}
 		"c.go:7:1 *ast.FuncDecl ini:c1()",
 	})
 }
+
+func TestFilterNilAnalyzer(t *testing.T) {
+	const src = `//go:directive own ` + thisPath + `
+//go:directive "bad
+
+package p
+
+//own:a1
+//ini:a2
+//def:a3
+//def:a4 x
+func A() {}
+`
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "a.go", src, parser.ParseComments)
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := New(newPass(fset, []*ast.File{f}))
+	in.AddPrefix("ini", thisPath)
+
+	// //go:directive lines and AddPrefix pairs are ignored, and the invalid
+	// //go:directive is not even examined (so not logged).
+	var logbuf bytes.Buffer
+	log.SetOutput(&logbuf)
+	out := in.Filter(nil, "def")
+	log.SetOutput(os.Stderr)
+
+	got := describe(fset, []*ast.File{f}, out)
+	want := []string{"a.go:10:1 *ast.FuncDecl def:a3() def:a4(x)"}
+	if !slices.Equal(got, want) {
+		t.Errorf("got:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+	if logbuf.Len() != 0 {
+		t.Errorf("unexpected log output: %q", logbuf.String())
+	}
+}

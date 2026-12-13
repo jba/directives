@@ -129,6 +129,11 @@ func validTool(tool string) bool {
 // So the pairs added with AddPrefix are the initial set for every file,
 // overridden in a file by its //go:directive lines for a.
 //
+// If a is nil, the set is {defaultPrefix} for every file: //go:directive
+// lines and AddPrefix pairs are ignored.
+//
+// It is an error to call Filter on an Inspector returned by Filter.
+//
 // A //go:directive is file-level if it is associated with the *ast.File
 // (see [ast.NewCommentMap]), as is a comment before the package clause.
 // A //go:directive that does not have two arguments, or whose PREFIX is not a
@@ -139,13 +144,20 @@ func validTool(tool string) bool {
 // the one a is declared in (for example, if a is constructed by a function
 // in another package), the result is that package's path.
 func (in *Inspector) Filter(a *analysis.Analyzer, defaultPrefix string) *Inspector {
-	path := analyzerPkgPath(a)
 	out := &Inspector{
 		fset:       in.fset,
 		files:      in.files,
 		directives: make(map[ast.Node][]ast.Directive),
 		prefixes:   slices.Clone(in.prefixes),
 	}
+	if a == nil {
+		keep := map[string]bool{defaultPrefix: true}
+		for node, ds := range in.directives {
+			out.add(node, ds, keep)
+		}
+		return out
+	}
+	path := analyzerPkgPath(a)
 	// The prefixes from AddPrefix.
 	initial := make(map[string]bool)
 	for _, pp := range in.prefixes {
@@ -183,18 +195,22 @@ func (in *Inspector) Filter(a *analysis.Analyzer, defaultPrefix string) *Inspect
 		prefixes[f] = ps
 	}
 	for node, ds := range in.directives {
-		ps := prefixes[in.fileOf(node)]
-		var kept []ast.Directive
-		for _, d := range ds {
-			if ps[d.Tool] {
-				kept = append(kept, d)
-			}
-		}
-		if kept != nil {
-			out.directives[node] = kept
-		}
+		out.add(node, ds, prefixes[in.fileOf(node)])
 	}
 	return out
+}
+
+// add records the directives of ds whose Tool is in keep as those of node.
+func (in *Inspector) add(node ast.Node, ds []ast.Directive, keep map[string]bool) {
+	var kept []ast.Directive
+	for _, d := range ds {
+		if keep[d.Tool] {
+			kept = append(kept, d)
+		}
+	}
+	if kept != nil {
+		in.directives[node] = kept
+	}
 }
 
 // fileOf returns the file of in containing n, or nil.
