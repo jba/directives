@@ -684,11 +684,11 @@ func TestForLineFiles(t *testing.T) {
 	}
 }
 
-func TestParseExpr(t *testing.T) {
+func TestParseArg(t *testing.T) {
 	const src = `package p
 
 //dbc:require x > lim && y != nil // trailing
-//chk:guard a.mu b.mu
+//chk:guard a.mu mu
 //dbc:require x > )
 //chk:guard "a.mu"
 func F() {}
@@ -702,32 +702,43 @@ func F() {}
 	pos := func(p token.Pos) string { return fset.Position(p).String() }
 
 	for _, test := range []struct {
-		d       ast.Directive
-		arg     string
+		d       int    // index in ds
+		arg     int    // index of argument for ParseArg, or -1 for ParseArgs
 		want    string // expression and position of its first and last identifiers
 		wantErr string // error and its position
 	}{
-		{ds[0], ds[0].Args, "x > lim && y != nil a.go:3:15 a.go:3:31", ""},
-		{ds[1], ds[1].Args, "", "a.go:4:18: expected 'EOF', found b"},
-		{ds[1], "a.mu", "a.mu a.go:4:13 a.go:4:15", ""},
-		{ds[1], "b.mu", "b.mu a.go:4:18 a.go:4:20", ""},
-		{ds[2], ds[2].Args, "", "a.go:5:19: expected operand, found ')'"},
-		{ds[3], "a.mu", "a.mu a.go:6:14 a.go:6:16", ""},
-		{ds[3], "c.mu", "", `a.go:6:13: argument "c.mu" not found in directive`},
+		{0, -1, "x > lim && y != nil a.go:3:15 a.go:3:31", ""},
+		{1, -1, "", "a.go:4:18: expected 'EOF', found mu"},
+		{1, 0, "a.mu a.go:4:13 a.go:4:15", ""},
+		{1, 1, "mu a.go:4:18 a.go:4:18", ""}, // not the mu in a.mu
+		{2, -1, "", "a.go:5:19: expected operand, found ')'"},
+		{3, 0, "a.mu a.go:6:13 a.go:6:15", ""}, // one less: the position of the quote
 	} {
-		e, err := ParseExpr(test.d, test.arg)
+		d := ds[test.d]
+		var e ast.Expr
+		var err error
+		if test.arg < 0 {
+			e, err = ParseArgs(d)
+		} else {
+			args, aerr := d.ParseArgs()
+			if aerr != nil {
+				t.Fatal(aerr)
+			}
+			e, err = ParseArg(args[test.arg])
+		}
+		name := fmt.Sprintf("%s [%d]", d.Args, test.arg)
 		if err != nil {
 			var perr *ParseError
 			if !errors.As(err, &perr) {
-				t.Fatalf("%q: error %v is not a *ParseError", test.arg, err)
+				t.Fatalf("%s: error %v is not a *ParseError", name, err)
 			}
 			if got := pos(perr.Pos) + ": " + perr.Msg; got != test.wantErr {
-				t.Errorf("%s %q: error %q, want %q", test.d.Args, test.arg, got, test.wantErr)
+				t.Errorf("%s: error %q, want %q", name, got, test.wantErr)
 			}
 			continue
 		}
 		if test.wantErr != "" {
-			t.Errorf("%s %q: got no error, want %q", test.d.Args, test.arg, test.wantErr)
+			t.Errorf("%s: got no error, want %q", name, test.wantErr)
 			continue
 		}
 		var ids []*ast.Ident
@@ -739,7 +750,7 @@ func F() {}
 		})
 		got := fmt.Sprintf("%s %s %s", types.ExprString(e), pos(ids[0].Pos()), pos(ids[len(ids)-1].Pos()))
 		if got != test.want {
-			t.Errorf("%s %q: got %q, want %q", test.d.Args, test.arg, got, test.want)
+			t.Errorf("%s: got %q, want %q", name, got, test.want)
 		}
 	}
 }
@@ -824,7 +835,7 @@ func TestCheckExpr(t *testing.T) {
 			if d.Tool != "dbc" {
 				continue
 			}
-			e, err := ParseExpr(d, d.Args)
+			e, err := ParseArgs(d)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -865,7 +876,7 @@ func TestCheckExpr(t *testing.T) {
 		return lit == nil
 	})
 	d := in.ForLine(lit.Pos())[0]
-	e, err := ParseExpr(d, d.Args)
+	e, err := ParseArgs(d)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -889,7 +900,7 @@ func TestCheckFieldExpr(t *testing.T) {
 		}
 		for _, field := range st.Fields.List {
 			for _, d := range in.ForNode(field) {
-				e, err := ParseExpr(d, d.Args)
+				e, err := ParseArgs(d)
 				if err != nil {
 					t.Fatal(err)
 				}

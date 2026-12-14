@@ -332,30 +332,27 @@ func (in *Inspector) Filter(a *analysis.Analyzer, defaultPrefix string) *Inspect
 	return out
 }
 
-// ParseExpr parses arg, an argument of d, as a Go expression.
-// To parse all the arguments as one expression, pass d.Args.
+// ParseArg parses arg, an argument returned by [ast.Directive.ParseArgs],
+// as a Go expression.
 //
-// The positions in the result are those of the source: arg must appear in
-// d.Args, and its first occurrence is the one parsed. (So an argument
-// unquoted by [ast.Directive.ParseArgs] cannot be parsed if its quoted
-// form differs.) The result can be passed to [types.CheckExpr], whose
-// errors will then refer to the directive's comment.
+// The positions in the result are those of the source, computed from
+// arg.Pos. (For a quoted argument, arg.Pos is the position of the opening
+// quote, so the positions are one less than in the source, and are not
+// accurate if unquoting changed the text.) The result can be passed to
+// [types.CheckExpr], whose errors will then refer to the directive's
+// comment.
 //
-// If arg cannot be found or parsed, the error is a *ParseError.
-func ParseExpr(d ast.Directive, arg string) (ast.Expr, error) {
-	i := strings.Index(d.Args, arg)
-	if i < 0 {
-		return nil, &ParseError{d.ArgsPos, fmt.Sprintf("argument %q not found in directive", arg)}
-	}
-	pos := d.ArgsPos + token.Pos(i)
+// If arg cannot be parsed, the error is a *ParseError.
+func ParseArg(arg ast.DirectiveArg) (ast.Expr, error) {
+	pos := arg.Pos
 	if pos < 2 {
-		return nil, &ParseError{pos, "directive has no position"}
+		return nil, &ParseError{pos, "argument has no position"}
 	}
 	// Parse in a FileSet whose next file begins at pos, so that the
-	// positions in the result are those in d's FileSet.
+	// positions in the result are those in the directive's FileSet.
 	fset := token.NewFileSet()
 	fset.AddFile("", -1, int(pos)-2)
-	e, err := parser.ParseExprFrom(fset, "", arg, 0)
+	e, err := parser.ParseExprFrom(fset, "", arg.Arg, 0)
 	if err != nil {
 		perr := &ParseError{pos, err.Error()}
 		if list, ok := err.(scanner.ErrorList); ok && len(list) > 0 {
@@ -366,7 +363,13 @@ func ParseExpr(d ast.Directive, arg string) (ast.Expr, error) {
 	return e, nil
 }
 
-// A ParseError is an error returned by [ParseExpr].
+// ParseArgs parses all the arguments of d, d.Args, as a single Go
+// expression, as by [ParseArg].
+func ParseArgs(d ast.Directive) (ast.Expr, error) {
+	return ParseArg(ast.DirectiveArg{Arg: d.Args, Pos: d.ArgsPos})
+}
+
+// A ParseError is an error returned by [ParseArg] or [ParseArgs].
 type ParseError struct {
 	Pos token.Pos // in the FileSet of the directive
 	Msg string
@@ -378,7 +381,7 @@ func (e *ParseError) Error() string { return e.Msg }
 // node, in the scope that the directive's names refer to. It returns the
 // result of [types.CheckExpr], which records type information in info,
 // if it is not nil. The positions in expr should be those of the source,
-// as with [ParseExpr], so that errors refer to the directive.
+// as with [ParseArg], so that errors refer to the directive.
 //
 // The scope depends on node:
 //
@@ -472,7 +475,7 @@ func scopePos(node ast.Node) (token.Pos, error) {
 // selector expression, and nil otherwise.
 //
 // The positions in expr should be those of the source, as with
-// [ParseExpr], so that errors refer to the directive.
+// [ParseArg], so that errors refer to the directive.
 func CheckFieldExpr(pass *analysis.Pass, st *ast.StructType, expr ast.Expr, info *types.Info) (types.Object, error) {
 	styp := pass.TypesInfo.TypeOf(st)
 	if styp == nil {
