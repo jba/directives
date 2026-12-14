@@ -332,7 +332,7 @@ func (in *Inspector) Filter(a *analysis.Analyzer, defaultPrefix string) *Inspect
 	return out
 }
 
-// ParseArg parses arg, an argument returned by [ast.Directive.ParseArgs],
+// ParseArgExpr parses arg, an argument returned by [ast.Directive.ParseArgs],
 // as a Go expression.
 //
 // The positions in the result are those of the source, computed from
@@ -343,7 +343,7 @@ func (in *Inspector) Filter(a *analysis.Analyzer, defaultPrefix string) *Inspect
 // comment.
 //
 // If arg cannot be parsed, the error is a *ParseError.
-func ParseArg(arg ast.DirectiveArg) (ast.Expr, error) {
+func ParseArgExpr(arg ast.DirectiveArg) (ast.Expr, error) {
 	pos := arg.Pos
 	if pos < 2 {
 		return nil, &ParseError{pos, "argument has no position"}
@@ -363,13 +363,13 @@ func ParseArg(arg ast.DirectiveArg) (ast.Expr, error) {
 	return e, nil
 }
 
-// ParseArgs parses all the arguments of d, d.Args, as a single Go
-// expression, as by [ParseArg].
-func ParseArgs(d ast.Directive) (ast.Expr, error) {
-	return ParseArg(ast.DirectiveArg{Arg: d.Args, Pos: d.ArgsPos})
+// ParseArgsExpr parses all the arguments of d, d.Args, as a single Go
+// expression, as by [ParseArgExpr].
+func ParseArgsExpr(d ast.Directive) (ast.Expr, error) {
+	return ParseArgExpr(ast.DirectiveArg{Arg: d.Args, Pos: d.ArgsPos})
 }
 
-// A ParseError is an error returned by [ParseArg] or [ParseArgs].
+// A ParseError is an error returned by [ParseArgExpr] or [ParseArgsExpr].
 type ParseError struct {
 	Pos token.Pos // in the FileSet of the directive
 	Msg string
@@ -381,7 +381,7 @@ func (e *ParseError) Error() string { return e.Msg }
 // node, in the scope that the directive's names refer to. It returns the
 // result of [types.CheckExpr], which records type information in info,
 // if it is not nil. The positions in expr should be those of the source,
-// as with [ParseArg], so that errors refer to the directive.
+// as with [ParseArgExpr], so that errors refer to the directive.
 //
 // The scope depends on node:
 //
@@ -475,7 +475,7 @@ func scopePos(node ast.Node) (token.Pos, error) {
 // selector expression, and nil otherwise.
 //
 // The positions in expr should be those of the source, as with
-// [ParseArg], so that errors refer to the directive.
+// [ParseArgExpr], so that errors refer to the directive.
 func CheckFieldExpr(pass *analysis.Pass, st *ast.StructType, expr ast.Expr, info *types.Info) (types.Object, error) {
 	styp := pass.TypesInfo.TypeOf(st)
 	if styp == nil {

@@ -684,7 +684,7 @@ func TestForLineFiles(t *testing.T) {
 	}
 }
 
-func TestParseArg(t *testing.T) {
+func TestParseArgExpr(t *testing.T) {
 	const src = `package p
 
 //dbc:require x > lim && y != nil // trailing
@@ -703,7 +703,7 @@ func F() {}
 
 	for _, test := range []struct {
 		d       int    // index in ds
-		arg     int    // index of argument for ParseArg, or -1 for ParseArgs
+		arg     int    // index of argument for ParseArgExpr, or -1 for ParseArgsExpr
 		want    string // expression and position of its first and last identifiers
 		wantErr string // error and its position
 	}{
@@ -718,13 +718,13 @@ func F() {}
 		var e ast.Expr
 		var err error
 		if test.arg < 0 {
-			e, err = ParseArgs(d)
+			e, err = ParseArgsExpr(d)
 		} else {
 			args, aerr := d.ParseArgs()
 			if aerr != nil {
 				t.Fatal(aerr)
 			}
-			e, err = ParseArg(args[test.arg])
+			e, err = ParseArgExpr(args[test.arg])
 		}
 		name := fmt.Sprintf("%s [%d]", d.Args, test.arg)
 		if err != nil {
@@ -835,7 +835,7 @@ func TestCheckExpr(t *testing.T) {
 			if d.Tool != "dbc" {
 				continue
 			}
-			e, err := ParseArgs(d)
+			e, err := ParseArgsExpr(d)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -876,7 +876,7 @@ func TestCheckExpr(t *testing.T) {
 		return lit == nil
 	})
 	d := in.ForLine(lit.Pos())[0]
-	e, err := ParseArgs(d)
+	e, err := ParseArgsExpr(d)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -900,7 +900,7 @@ func TestCheckFieldExpr(t *testing.T) {
 		}
 		for _, field := range st.Fields.List {
 			for _, d := range in.ForNode(field) {
-				e, err := ParseArgs(d)
+				e, err := ParseArgsExpr(d)
 				if err != nil {
 					t.Fatal(err)
 				}
