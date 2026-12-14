@@ -34,6 +34,8 @@ var Analyzer = &analysis.Analyzer{
 	URL:        "https://pkg.go.dev/github.com/jba/directives",
 	Run:        func(pass *analysis.Pass) (any, error) { return New(pass.Fset, pass.Files, nil), nil },
 	ResultType: reflect.TypeFor[*Inspector](),
+	// Directives do not depend on type information.
+	RunDespiteErrors: true,
 }
 
 // An Inspector holds the directives of a set of files.
@@ -44,8 +46,10 @@ type Inspector struct {
 	decls []Decl          // passed to New
 	errs  []error         // sorted by position; see Errors
 
-	mu    sync.Mutex
-	nodes map[ast.Node][]ast.Directive // built by the first call to ForNode
+	// Built together by the first call to ForNode or Node.
+	mu      sync.Mutex
+	nodes   map[ast.Node][]ast.Directive // directives of each node
+	dirNode map[token.Pos]ast.Node       // node of each directive, by Slash
 }
 
 // A Decl declares that directives with Prefix (as their tool) are meant
@@ -162,10 +166,11 @@ func (in *Inspector) sortErrors() {
 // The caller must not modify the result.
 //
 // The errors of an Inspector returned by [New] are described there.
-// The errors of an Inspector returned by [Inspector.Filter] are those
-// meant for its analyzer: those for malformed directives whose tool is
-// one of the analyzer's prefixes in the file, and those for invalid
-// //go:directive lines whose PATH matches the analyzer.
+// The errors of an Inspector returned by [Inspector.FilterPath] are those
+// meant for its tool: those for malformed directives whose tool is
+// one of the tool's prefixes in the file, and those for invalid
+// //go:directive lines whose PATH is the tool's path. The same holds for
+// [Inspector.Filter].
 func (in *Inspector) Errors() []error {
 	return in.errs
 }
@@ -176,21 +181,31 @@ func byPos(a, b ast.Directive) int { return cmp.Compare(a.Slash, b.Slash) }
 // Directives are associated with nodes as comments are by [ast.NewCommentMap].
 // The caller must not modify the result.
 //
-// The first call to ForNode builds the association for all of in's files.
+// The first call to ForNode or [Inspector.Node] builds the association for
+// all of in's files.
 func (in *Inspector) ForNode(n ast.Node) []ast.Directive {
-	in.mu.Lock()
-	defer in.mu.Unlock()
-	if in.nodes == nil {
-		in.nodes = in.associate()
-	}
+	in.associate()
 	return in.nodes[n]
 }
 
-// associate returns a map from each node to its directives in in.dirs.
-func (in *Inspector) associate() map[ast.Node][]ast.Directive {
-	m := make(map[ast.Node][]ast.Directive)
+// Node returns the node that d is associated with, as by [Inspector.ForNode],
+// or nil if d is not one of in's directives.
+func (in *Inspector) Node(d ast.Directive) ast.Node {
+	in.associate()
+	return in.dirNode[d.Slash]
+}
+
+// associate builds in.nodes and in.dirNode, if they have not been built.
+func (in *Inspector) associate() {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	if in.nodes != nil {
+		return
+	}
+	in.nodes = make(map[ast.Node][]ast.Directive)
+	in.dirNode = make(map[token.Pos]ast.Node, len(in.dirs))
 	if len(in.dirs) == 0 {
-		return m
+		return
 	}
 	bySlash := make(map[token.Pos]ast.Directive, len(in.dirs))
 	for _, d := range in.dirs {
@@ -201,13 +216,13 @@ func (in *Inspector) associate() map[ast.Node][]ast.Directive {
 			for _, g := range groups {
 				for _, c := range g.List {
 					if d, ok := bySlash[c.Slash]; ok {
-						m[node] = append(m[node], d)
+						in.nodes[node] = append(in.nodes[node], d)
+						in.dirNode[d.Slash] = node
 					}
 				}
 			}
 		}
 	}
-	return m
 }
 
 // ForLine returns the directives on the line containing pos: those whose
@@ -246,42 +261,55 @@ func (in *Inspector) All() iter.Seq[ast.Directive] {
 }
 
 // Filter returns an Inspector holding the subset of in's directives that are
-// meant for analyzer a.
-//
-// A file declares the directive prefixes (tools) of an analyzer with
-// file-level directives of the form
-//
-//	//go:directive PREFIX PATH
-//
-// where PATH is the import path of the package declaring the analyzer
-// (see below). For each file, Filter selects a set of prefixes and keeps the
-// directives whose Tool is in the set:
-//
-//   - If the file has a //go:directive whose PATH matches a, the set is
-//     the PREFIXes of those lines.
-//   - Otherwise, if declarations passed to [New] have a Path that
-//     matches a, the set is their Prefixes.
-//   - Otherwise, the set is {defaultPrefix}.
-//
-// So the declarations passed to New are the initial set for every file,
-// overridden in a file by its //go:directive lines for a.
-//
-// If a is nil, the set is {defaultPrefix} for every file: //go:directive
-// lines and the declarations passed to New are ignored.
-//
-// It is an error to call Filter on an Inspector returned by Filter.
-//
-// A //go:directive must precede the package clause. One that does not, or
-// that does not have the form above, has no effect on the selection; [New]
-// records it as an error (see [Inspector.Errors]).
+// meant for analyzer a. It is [Inspector.FilterPath] with the import path
+// of the package declaring a, or with "" if a is nil.
 //
 // The import path of a's package is determined by reflection, from the
 // symbol name of a.Run. If a.Run is defined in a different package from
 // the one a is declared in (for example, if a is constructed by a function
 // in another package), the result is that package's path.
 func (in *Inspector) Filter(a *analysis.Analyzer, defaultPrefix string) *Inspector {
+	path := ""
+	if a != nil {
+		path = analyzerPkgPath(a)
+	}
+	return in.FilterPath(path, defaultPrefix)
+}
+
+// FilterPath returns an Inspector holding the subset of in's directives that
+// are meant for the tool identified by path.
+//
+// A file declares the directive prefixes (tools) of a tool with
+// file-level directives of the form
+//
+//	//go:directive PREFIX PATH
+//
+// where PATH identifies the tool. By convention, it is the import path of
+// the package declaring an analyzer, or, for prefixes shared by the
+// analyzers of a module, the module path. For each file, FilterPath selects
+// a set of prefixes and keeps the directives whose Tool is in the set:
+//
+//   - If the file has a //go:directive whose PATH is path, the set is
+//     the PREFIXes of those lines.
+//   - Otherwise, if declarations passed to [New] have a Path that is
+//     path, the set is their Prefixes.
+//   - Otherwise, the set is {defaultPrefix}.
+//
+// So the declarations passed to New are the initial set for every file,
+// overridden in a file by its //go:directive lines for path.
+//
+// If path is "", the set is {defaultPrefix} for every file: //go:directive
+// lines and the declarations passed to New are ignored.
+//
+// It is an error to call FilterPath or [Inspector.Filter] on an Inspector
+// returned by either.
+//
+// A //go:directive must precede the package clause. One that does not, or
+// that does not have the form above, has no effect on the selection; [New]
+// records it as an error (see [Inspector.Errors]).
+func (in *Inspector) FilterPath(path, defaultPrefix string) *Inspector {
 	out := &Inspector{fset: in.fset, files: in.files, decls: in.decls}
-	if a == nil {
+	if path == "" {
 		for _, d := range in.dirs {
 			if d.Tool == defaultPrefix {
 				out.dirs = append(out.dirs, d)
@@ -294,11 +322,10 @@ func (in *Inspector) Filter(a *analysis.Analyzer, defaultPrefix string) *Inspect
 		}
 		return out
 	}
-	path := analyzerPkgPath(a)
 	// The prefixes declared to New.
 	initial := make(map[string]bool)
 	for _, d := range in.decls {
-		if path != "" && d.Path == path {
+		if d.Path == path {
 			initial[d.Prefix] = true
 		}
 	}
@@ -307,7 +334,7 @@ func (in *Inspector) Filter(a *analysis.Analyzer, defaultPrefix string) *Inspect
 		fdirs := in.between(f.FileStart, f.FileEnd+1)
 		ps := make(map[string]bool)
 		for _, d := range in.between(f.FileStart, f.Package) {
-			if p, ok := goDirectivePrefix(d, path); ok && path != "" {
+			if p, ok := goDirectivePrefix(d, path); ok {
 				ps[p] = true
 			}
 		}

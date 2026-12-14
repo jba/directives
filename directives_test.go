@@ -939,3 +939,111 @@ func TestCheckFieldExpr(t *testing.T) {
 		t.Errorf("got:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 	}
 }
+
+func TestNode(t *testing.T) {
+	const src = `package p
+
+//chk:a
+//def:b
+func A() {}
+
+type T struct {
+	X int //chk:x
+}
+`
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "a.go", src, parser.ParseComments)
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := New(fset, []*ast.File{f}, nil)
+	// Node is the inverse of ForNode.
+	for d := range in.All() {
+		n := in.Node(d)
+		if n == nil || !slices.Contains(in.ForNode(n), d) {
+			t.Errorf("%s:%s: Node = %T, which does not have the directive", d.Tool, d.Name, n)
+		}
+	}
+	var got []string
+	for d := range in.All() {
+		got = append(got, fmt.Sprintf("%s %T", d.Name, in.Node(d)))
+	}
+	if want := []string{"a *ast.FuncDecl", "b *ast.FuncDecl", "x *ast.Field"}; !slices.Equal(got, want) {
+		t.Errorf("got %v, want %v", got, want)
+	}
+	// A filtered Inspector has only its own directives.
+	out := in.Filter(nil, "def")
+	for d := range in.All() {
+		if n := out.Node(d); (n != nil) != (d.Tool == "def") {
+			t.Errorf("filtered: Node(%s:%s) = %T", d.Tool, d.Name, n)
+		}
+	}
+	if n := in.Node(ast.Directive{}); n != nil {
+		t.Errorf("Node of zero Directive = %T, want nil", n)
+	}
+}
+
+func TestFilterPath(t *testing.T) {
+	const src = `//go:directive sc honnef.co/go/tools
+//go:directive bad
+//go:directive x honnef.co/go/tools/more
+
+package p
+
+//lint:ignore SA1 reason
+//sc:ignore SA2 reason
+//sc:Bad
+//x:other
+func A() {}
+`
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "a.go", src, parser.ParseComments)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := []*ast.File{f}
+	names := func(in *Inspector) []string {
+		var s []string
+		for d := range in.All() {
+			s = append(s, d.Tool+":"+d.Name)
+		}
+		return s
+	}
+	in := New(fset, files, nil)
+
+	// The //go:directive for the path selects sc; matching is exact,
+	// so x (declared for a longer path) is not selected.
+	out := in.FilterPath("honnef.co/go/tools", "lint")
+	if got, want := names(out), []string{"sc:ignore"}; !slices.Equal(got, want) {
+		t.Errorf("FilterPath: got %v, want %v", got, want)
+	}
+	if got, want := errStrings(out), []string{`a.go:9: malformed directive "//sc:Bad"`}; !slices.Equal(got, want) {
+		t.Errorf("FilterPath errors: got %q, want %q", got, want)
+	}
+
+	// Another path gets the default prefix.
+	if got, want := names(in.FilterPath("example.com/other", "lint")), []string{"lint:ignore"}; !slices.Equal(got, want) {
+		t.Errorf("other path: got %v, want %v", got, want)
+	}
+
+	// "" ignores //go:directive lines, like Filter(nil, ...).
+	if got, want := names(in.FilterPath("", "sc")), names(in.Filter(nil, "sc")); !slices.Equal(got, want) {
+		t.Errorf(`FilterPath(""): got %v, want %v`, got, want)
+	}
+
+	// Decls passed to New apply when a file has no //go:directive for the path.
+	g, err := parser.ParseFile(fset, "b.go", "package p\n\n//lint:a\n//dc:b\nvar V int\n", parser.ParseComments)
+	if err != nil {
+		t.Fatal(err)
+	}
+	in = New(fset, []*ast.File{g}, []Decl{{"dc", "honnef.co/go/tools"}})
+	if got, want := names(in.FilterPath("honnef.co/go/tools", "lint")), []string{"dc:b"}; !slices.Equal(got, want) {
+		t.Errorf("decls: got %v, want %v", got, want)
+	}
+}
+
+func TestAnalyzerRunDespiteErrors(t *testing.T) {
+	if !Analyzer.RunDespiteErrors {
+		t.Error("Analyzer.RunDespiteErrors is false")
+	}
+}
