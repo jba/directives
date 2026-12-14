@@ -5,7 +5,7 @@ comments, as defined by [`go/ast.ParseDirective`](https://pkg.go.dev/go/ast#Pars
 in Go source files.
 
 ```go
-in := directives.New(pass, nil)
+in := directives.New(pass.Fset, pass.Files, nil)
 for _, d := range in.ForNode(funcDecl) { ... }
 ```
 

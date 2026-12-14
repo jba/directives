@@ -32,7 +32,7 @@ var Analyzer = &analysis.Analyzer{
 	Name:       "directives",
 	Doc:        "build an Inspector for the directives of a package",
 	URL:        "https://pkg.go.dev/github.com/jba/directives",
-	Run:        func(pass *analysis.Pass) (any, error) { return New(pass, nil), nil },
+	Run:        func(pass *analysis.Pass) (any, error) { return New(pass.Fset, pass.Files, nil), nil },
 	ResultType: reflect.TypeFor[*Inspector](),
 }
 
@@ -55,8 +55,8 @@ type Decl struct {
 	Path   string
 }
 
-// New returns an Inspector for the directives of all tools in the
-// files of pass, which must have been parsed with [parser.ParseComments].
+// New returns an Inspector for the directives of all tools in files,
+// which must have been parsed with [parser.ParseComments] into fset.
 //
 // The decls are the initial prefix declarations used by [Inspector.Filter]
 // for every file. They may be nil.
@@ -70,15 +70,15 @@ type Decl struct {
 //     does not have the form described at [Inspector.Filter].
 //
 // See [Inspector.Errors].
-func New(pass *analysis.Pass, decls []Decl) *Inspector {
-	in := &Inspector{fset: pass.Fset, files: pass.Files, decls: slices.Clone(decls)}
-	for _, f := range pass.Files {
+func New(fset *token.FileSet, files []*ast.File, decls []Decl) *Inspector {
+	in := &Inspector{fset: fset, files: files, decls: slices.Clone(decls)}
+	for _, f := range files {
 		for _, g := range f.Comments {
 			for _, c := range g.List {
 				d, ok := ast.ParseDirective(c.Slash, c.Text)
 				if !ok {
 					if tool, ok := malformedTool(c.Text); ok {
-						in.addError(&directiveError{pos: c.Slash, tool: tool, msg: fmt.Sprintf("malformed directive %q", c.Text)})
+						in.addError(&Error{Pos: c.Slash, Tool: tool, Msg: fmt.Sprintf("malformed directive %q", c.Text)})
 					}
 					continue
 				}
@@ -99,17 +99,17 @@ func New(pass *analysis.Pass, decls []Decl) *Inspector {
 // File-level directives precede the package clause.
 func (in *Inspector) checkGoDirective(d ast.Directive, fileLevel bool) {
 	args, err := d.ParseArgs()
-	de := &directiveError{pos: d.Slash}
+	de := &Error{Pos: d.Slash}
 	if err == nil && len(args) >= 2 {
-		de.path = args[1].Arg
+		de.Path = args[1].Arg
 	}
 	switch {
 	case !fileLevel:
-		de.msg = "//go:directive must precede the package clause"
+		de.Msg = "//go:directive must precede the package clause"
 	case err != nil:
-		de.msg = fmt.Sprintf("invalid //go:directive: %v", err)
+		de.Msg = fmt.Sprintf("invalid //go:directive: %v", err)
 	case len(args) != 2 || !validTool(args[0].Arg):
-		de.msg = "invalid //go:directive: want //go:directive PREFIX PATH"
+		de.Msg = "invalid //go:directive: want //go:directive PREFIX PATH"
 	default:
 		return
 	}
@@ -129,35 +129,36 @@ func goDirectivePrefix(d ast.Directive, path string) (string, bool) {
 	return args[0].Arg, true
 }
 
-// A directiveError is an error in a directive comment.
-type directiveError struct {
-	posn token.Position // of the comment
-	pos  token.Pos      // of the comment
-	tool string         // tool of a malformed directive
-	path string         // PATH argument of an invalid //go:directive, if known
-	msg  string
+// An Error is an error in a directive comment.
+// The errors returned by [Inspector.Errors] are of type *Error.
+type Error struct {
+	Pos      token.Pos      // of the comment
+	Position token.Position // of the comment
+	Tool     string         // tool of a malformed directive, or ""
+	Path     string         // PATH of an invalid //go:directive, if known, or ""
+	Msg      string
 }
 
-func (e *directiveError) Error() string {
-	return fmt.Sprintf("%s:%d: %s", e.posn.Filename, e.posn.Line, e.msg)
+// Error returns the file and line of e's comment, followed by its message.
+func (e *Error) Error() string {
+	return fmt.Sprintf("%s:%d: %s", e.Position.Filename, e.Position.Line, e.Msg)
 }
 
 // addError records e, setting its file position.
-func (in *Inspector) addError(e *directiveError) {
-	e.posn = in.fset.Position(e.pos)
+func (in *Inspector) addError(e *Error) {
+	e.Position = in.fset.Position(e.Pos)
 	in.errs = append(in.errs, e)
 }
 
 // sortErrors sorts in.errs by position.
 func (in *Inspector) sortErrors() {
 	slices.SortStableFunc(in.errs, func(a, b error) int {
-		return cmp.Compare(a.(*directiveError).pos, b.(*directiveError).pos)
+		return cmp.Compare(a.(*Error).Pos, b.(*Error).Pos)
 	})
 }
 
 // Errors returns the errors found in in's files, in position order.
-// Each error message begins with the file and line of the comment
-// containing the error.
+// Each is an [*Error].
 // The caller must not modify the result.
 //
 // The errors of an Inspector returned by [New] are described there.
@@ -236,6 +237,9 @@ func (in *Inspector) between(start, end token.Pos) []ast.Directive {
 	return in.dirs[i : i+j : i+j]
 }
 
+// Len returns the number of directives in in.
+func (in *Inspector) Len() int { return len(in.dirs) }
+
 // All returns an iterator over all the directives of in, in position order.
 func (in *Inspector) All() iter.Seq[ast.Directive] {
 	return slices.Values(in.dirs)
@@ -284,7 +288,7 @@ func (in *Inspector) Filter(a *analysis.Analyzer, defaultPrefix string) *Inspect
 			}
 		}
 		for _, err := range in.errs {
-			if err.(*directiveError).tool == defaultPrefix {
+			if err.(*Error).Tool == defaultPrefix {
 				out.errs = append(out.errs, err)
 			}
 		}
@@ -319,9 +323,9 @@ func (in *Inspector) Filter(a *analysis.Analyzer, defaultPrefix string) *Inspect
 			}
 		}
 		for _, err := range in.errs {
-			e := err.(*directiveError)
-			if f.FileStart <= e.pos && e.pos <= f.FileEnd &&
-				(e.tool != "" && ps[e.tool] || e.path != "" && e.path == path) {
+			e := err.(*Error)
+			if f.FileStart <= e.Pos && e.Pos <= f.FileEnd &&
+				(e.Tool != "" && ps[e.Tool] || e.Path != "" && e.Path == path) {
 				out.errs = append(out.errs, err)
 			}
 		}

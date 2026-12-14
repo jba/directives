@@ -19,11 +19,6 @@ import (
 	"golang.org/x/tools/go/analysis/passes/inspect"
 )
 
-// newPass returns a Pass with the given files.
-func newPass(fset *token.FileSet, files []*ast.File) *analysis.Pass {
-	return &analysis.Pass{Fset: fset, Files: files}
-}
-
 const srcA = `//chk:pkg on package
 package p
 
@@ -75,7 +70,7 @@ func TestNew(t *testing.T) {
 		}
 		files = append(files, f)
 	}
-	in := New(newPass(fset, files), nil)
+	in := New(fset, files, nil)
 
 	// Describe each node with directives as "line:Type" and its directives.
 	var got []string
@@ -138,7 +133,7 @@ func F() {}
 	if err != nil {
 		t.Fatal(err)
 	}
-	in := New(newPass(fset, []*ast.File{f}), nil)
+	in := New(fset, []*ast.File{f}, nil)
 	want := []string{
 		`a.go:1: invalid //go:directive: want //go:directive PREFIX PATH`,
 		`a.go:2: invalid //go:directive: want //go:directive PREFIX PATH`,
@@ -157,6 +152,17 @@ func F() {}
 		if !strings.HasPrefix(got[i], want[i]) {
 			t.Errorf("error %d: got %q, want prefix %q", i, got[i], want[i])
 		}
+	}
+	// Errors are *Errors with their details.
+	var e0, e9 *Error
+	if !errors.As(in.Errors()[3], &e0) || !errors.As(in.Errors()[5], &e9) {
+		t.Fatal("errors are not *Error")
+	}
+	if e0.Path != "a" || e0.Tool != "" || e0.Position.Line != 4 || fset.Position(e0.Pos).Line != 4 {
+		t.Errorf("//go:directive chk a b: got %+v", e0)
+	}
+	if e9.Tool != "chk" || e9.Path != "" || e9.Msg != `malformed directive "//chk:   bad args"` {
+		t.Errorf("//chk:   bad args: got %+v", e9)
 	}
 	// Errors are not cloned.
 	if e1, e2 := in.Errors(), in.Errors(); &e1[0] != &e2[0] {
@@ -289,7 +295,7 @@ var W int
 		}
 		astFiles = append(astFiles, f)
 	}
-	in := New(newPass(fset, astFiles), nil)
+	in := New(fset, astFiles, nil)
 
 	out := in.Filter(testAnalyzer, "def")
 
@@ -412,7 +418,7 @@ func C() {}
 	}
 
 	// Without decls, the default applies where there is no override.
-	check("no decls", New(newPass(fset, astFiles), nil), []string{
+	check("no decls", New(fset, astFiles, nil), []string{
 		"a.go:7:1 *ast.FuncDecl def:a3()",
 		"b.go:8:1 *ast.FuncDecl own:b2()",
 	})
@@ -422,7 +428,7 @@ func C() {}
 		{"two", thisPath},
 		{"zzz", "example.com/other"}, // for another analyzer
 	}
-	check("decls", New(newPass(fset, astFiles), decls), []string{
+	check("decls", New(fset, astFiles, decls), []string{
 		"a.go:7:1 *ast.FuncDecl ini:a1() two:a2()",
 		"b.go:8:1 *ast.FuncDecl own:b2()",
 		"c.go:7:1 *ast.FuncDecl ini:c1()",
@@ -446,7 +452,7 @@ func A() {}
 	if err != nil {
 		t.Fatal(err)
 	}
-	in := New(newPass(fset, []*ast.File{f}), []Decl{{"ini", thisPath}})
+	in := New(fset, []*ast.File{f}, []Decl{{"ini", thisPath}})
 
 	// //go:directive lines and decls are ignored, and so are their errors.
 	out := in.Filter(nil, "def")
@@ -478,11 +484,17 @@ type T struct {
 	if err != nil {
 		t.Fatal(err)
 	}
-	in := New(newPass(fset, []*ast.File{f}), nil)
+	in := New(fset, []*ast.File{f}, nil)
 
 	var got []string
 	for d := range in.All() {
 		got = append(got, fmt.Sprintf("%s %s:%s", fset.Position(d.Slash), d.Tool, d.Name))
+	}
+	if got := in.Len(); got != 4 {
+		t.Errorf("Len = %d, want 4", got)
+	}
+	if got := in.Filter(nil, "def").Len(); got != 1 {
+		t.Errorf("filtered Len = %d, want 1", got)
 	}
 	// In position order.
 	want := []string{"a.go:1:1 chk:pkg", "a.go:4:1 chk:a1", "a.go:5:1 def:a2", "a.go:9:8 chk:x"}
@@ -577,7 +589,7 @@ var V int
 		t.Fatal(err)
 	}
 	tf := fset.File(f.Pos())
-	in := New(newPass(fset, []*ast.File{f}), nil)
+	in := New(fset, []*ast.File{f}, nil)
 
 	for line, want := range map[int][]string{
 		1:  nil,
@@ -629,7 +641,7 @@ func A() {}
 	if err != nil {
 		t.Fatal(err)
 	}
-	in := New(newPass(fset, []*ast.File{f}), nil)
+	in := New(fset, []*ast.File{f}, nil)
 	fn := f.Decls[0]
 
 	// The first calls race to build the map.
@@ -663,7 +675,7 @@ func TestForLineFiles(t *testing.T) {
 		files = append(files, f)
 	}
 	slices.Reverse(files)
-	in := New(newPass(fset, files), nil)
+	in := New(fset, files, nil)
 
 	for _, f := range files {
 		ds := in.ForLine(f.Decls[0].Pos())
@@ -698,7 +710,7 @@ func F() {}
 	if err != nil {
 		t.Fatal(err)
 	}
-	ds := New(newPass(fset, []*ast.File{f}), nil).ForNode(f.Decls[0])
+	ds := New(fset, []*ast.File{f}, nil).ForNode(f.Decls[0])
 	pos := func(p token.Pos) string { return fset.Position(p).String() }
 
 	for _, test := range []struct {
@@ -822,7 +834,7 @@ func checkPass(t *testing.T) (*analysis.Pass, *ast.File) {
 
 func TestCheckExpr(t *testing.T) {
 	pass, f := checkPass(t)
-	in := New(pass, nil)
+	in := New(pass.Fset, pass.Files, nil)
 	var got []string
 	ast.Inspect(f, func(n ast.Node) bool {
 		if n == nil {
@@ -891,7 +903,7 @@ func TestCheckExpr(t *testing.T) {
 
 func TestCheckFieldExpr(t *testing.T) {
 	pass, f := checkPass(t)
-	in := New(pass, nil)
+	in := New(pass.Fset, pass.Files, nil)
 	var got []string
 	ast.Inspect(f, func(n ast.Node) bool {
 		st, ok := n.(*ast.StructType)
