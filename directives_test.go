@@ -1047,3 +1047,73 @@ func TestAnalyzerRunDespiteErrors(t *testing.T) {
 		t.Error("Analyzer.RunDespiteErrors is false")
 	}
 }
+
+func TestFilterPathNames(t *testing.T) {
+	const src = `//go:directive cl example.com/tool
+
+package p
+
+//cl:guard mu
+//cl:gaurd mu
+//cl:Bad
+//other:x
+var V int
+
+//cl:read
+var W int
+`
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "a.go", src, parser.ParseComments)
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := New(fset, []*ast.File{f}, nil)
+	for _, path := range []string{"example.com/tool", ""} {
+		prefix := "lint"
+		if path == "" {
+			prefix = "cl"
+		}
+		out := in.FilterPath(path, prefix, "guard", "read")
+		var got []string
+		for d := range out.All() {
+			got = append(got, d.Name)
+		}
+		if want := []string{"guard", "read"}; !slices.Equal(got, want) {
+			t.Errorf("%q: directives: got %v, want %v", path, got, want)
+		}
+		wantErrs := []string{
+			"a.go:6: unknown directive //cl:gaurd",
+			`a.go:7: malformed directive "//cl:Bad"`,
+		}
+		if got := errStrings(out); !slices.Equal(got, wantErrs) {
+			t.Errorf("%q: errors: got %q, want %q", path, got, wantErrs)
+		}
+	}
+	// No names: every name is valid.
+	if n := in.FilterPath("example.com/tool", "lint").Len(); n != 3 {
+		t.Errorf("no names: got %d directives, want 3", n)
+	}
+}
+
+func TestErrorEnd(t *testing.T) {
+	const src = "//go:directive bad\n\npackage p\n\n//chk:Bad stuff\n//chk:nope arg\nvar V int\n"
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "a.go", src, parser.ParseComments)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := func(e *Error) string {
+		return src[fset.Position(e.Pos).Offset:fset.Position(e.End).Offset]
+	}
+	var got []string
+	for _, e := range New(fset, []*ast.File{f}, nil).FilterPath("", "chk", "yes").Errors() {
+		got = append(got, text(e))
+	}
+	for _, e := range New(fset, []*ast.File{f}, nil).Errors() {
+		got = append(got, text(e))
+	}
+	want := []string{"//chk:Bad stuff", "//chk:nope arg", "//go:directive bad", "//chk:Bad stuff"}
+	if !slices.Equal(got, want) {
+		t.Errorf("got %q, want %q", got, want)
+	}
+}

@@ -44,7 +44,7 @@ type Inspector struct {
 	files []*ast.File
 	dirs  []ast.Directive // sorted by position
 	decls []Decl          // passed to New
-	errs  []error         // sorted by position; see Errors
+	errs  []*Error        // sorted by position; see Errors
 
 	// Built together by the first call to ForNode or Node.
 	mu      sync.Mutex
@@ -82,7 +82,7 @@ func New(fset *token.FileSet, files []*ast.File, decls []Decl) *Inspector {
 				d, ok := ast.ParseDirective(c.Slash, c.Text)
 				if !ok {
 					if tool, ok := malformedTool(c.Text); ok {
-						in.addError(&Error{Pos: c.Slash, Tool: tool, Msg: fmt.Sprintf("malformed directive %q", c.Text)})
+						in.addError(&Error{Pos: c.Slash, End: c.End(), Tool: tool, Msg: fmt.Sprintf("malformed directive %q", c.Text)})
 					}
 					continue
 				}
@@ -103,7 +103,7 @@ func New(fset *token.FileSet, files []*ast.File, decls []Decl) *Inspector {
 // File-level directives precede the package clause.
 func (in *Inspector) checkGoDirective(d ast.Directive, fileLevel bool) {
 	args, err := d.ParseArgs()
-	de := &Error{Pos: d.Slash}
+	de := &Error{Pos: d.Slash, End: d.End()}
 	if err == nil && len(args) >= 2 {
 		de.Path = args[1].Arg
 	}
@@ -136,7 +136,8 @@ func goDirectivePrefix(d ast.Directive, path string) (string, bool) {
 // An Error is an error in a directive comment.
 // The errors returned by [Inspector.Errors] are of type *Error.
 type Error struct {
-	Pos      token.Pos      // of the comment
+	Pos      token.Pos      // start of the comment
+	End      token.Pos      // end of the comment
 	Position token.Position // of the comment
 	Tool     string         // tool of a malformed directive, or ""
 	Path     string         // PATH of an invalid //go:directive, if known, or ""
@@ -156,13 +157,12 @@ func (in *Inspector) addError(e *Error) {
 
 // sortErrors sorts in.errs by position.
 func (in *Inspector) sortErrors() {
-	slices.SortStableFunc(in.errs, func(a, b error) int {
-		return cmp.Compare(a.(*Error).Pos, b.(*Error).Pos)
+	slices.SortStableFunc(in.errs, func(a, b *Error) int {
+		return cmp.Compare(a.Pos, b.Pos)
 	})
 }
 
 // Errors returns the errors found in in's files, in position order.
-// Each is an [*Error].
 // The caller must not modify the result.
 //
 // The errors of an Inspector returned by [New] are described there.
@@ -170,8 +170,9 @@ func (in *Inspector) sortErrors() {
 // meant for its tool: those for malformed directives whose tool is
 // one of the tool's prefixes in the file, and those for invalid
 // //go:directive lines whose PATH is the tool's path. The same holds for
-// [Inspector.Filter].
-func (in *Inspector) Errors() []error {
+// [Inspector.Filter]; if names were passed to FilterPath, they also include
+// an error for each directive of the tool whose name is not one of them.
+func (in *Inspector) Errors() []*Error {
 	return in.errs
 }
 
@@ -268,12 +269,12 @@ func (in *Inspector) All() iter.Seq[ast.Directive] {
 // symbol name of a.Run. If a.Run is defined in a different package from
 // the one a is declared in (for example, if a is constructed by a function
 // in another package), the result is that package's path.
-func (in *Inspector) Filter(a *analysis.Analyzer, defaultPrefix string) *Inspector {
+func (in *Inspector) Filter(a *analysis.Analyzer, defaultPrefix string, names ...string) *Inspector {
 	path := ""
 	if a != nil {
 		path = analyzerPkgPath(a)
 	}
-	return in.FilterPath(path, defaultPrefix)
+	return in.FilterPath(path, defaultPrefix, names...)
 }
 
 // FilterPath returns an Inspector holding the subset of in's directives that
@@ -301,25 +302,42 @@ func (in *Inspector) Filter(a *analysis.Analyzer, defaultPrefix string) *Inspect
 // If path is "", the set is {defaultPrefix} for every file: //go:directive
 // lines and the declarations passed to New are ignored.
 //
+// If names are given, they are the only valid directive names of the tool:
+// a selected directive whose Name is not one of them is omitted from the
+// result and recorded as an error, so that a misspelled directive is
+// reported rather than ignored. If no names are given, every name is valid.
+//
 // It is an error to call FilterPath or [Inspector.Filter] on an Inspector
 // returned by either.
 //
 // A //go:directive must precede the package clause. One that does not, or
 // that does not have the form above, has no effect on the selection; [New]
 // records it as an error (see [Inspector.Errors]).
-func (in *Inspector) FilterPath(path, defaultPrefix string) *Inspector {
+func (in *Inspector) FilterPath(path, defaultPrefix string, names ...string) *Inspector {
 	out := &Inspector{fset: in.fset, files: in.files, decls: in.decls}
+	// keep adds d to out if its name is valid, and records an error otherwise.
+	keep := func(d ast.Directive) {
+		if len(names) == 0 || slices.Contains(names, d.Name) {
+			out.dirs = append(out.dirs, d)
+			return
+		}
+		e := &Error{Pos: d.Slash, End: d.End(), Tool: d.Tool, Path: path,
+			Msg: fmt.Sprintf("unknown directive //%s:%s", d.Tool, d.Name)}
+		e.Position = in.fset.Position(e.Pos)
+		out.errs = append(out.errs, e)
+	}
 	if path == "" {
 		for _, d := range in.dirs {
 			if d.Tool == defaultPrefix {
-				out.dirs = append(out.dirs, d)
+				keep(d)
 			}
 		}
-		for _, err := range in.errs {
-			if err.(*Error).Tool == defaultPrefix {
-				out.errs = append(out.errs, err)
+		for _, e := range in.errs {
+			if e.Tool == defaultPrefix {
+				out.errs = append(out.errs, e)
 			}
 		}
+		out.sortErrors()
 		return out
 	}
 	// The prefixes declared to New.
@@ -346,14 +364,13 @@ func (in *Inspector) FilterPath(path, defaultPrefix string) *Inspector {
 		}
 		for _, d := range fdirs {
 			if ps[d.Tool] {
-				out.dirs = append(out.dirs, d)
+				keep(d)
 			}
 		}
-		for _, err := range in.errs {
-			e := err.(*Error)
+		for _, e := range in.errs {
 			if f.FileStart <= e.Pos && e.Pos <= f.FileEnd &&
 				(e.Tool != "" && ps[e.Tool] || e.Path != "" && e.Path == path) {
-				out.errs = append(out.errs, err)
+				out.errs = append(out.errs, e)
 			}
 		}
 	}
