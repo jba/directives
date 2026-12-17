@@ -1117,3 +1117,131 @@ func TestErrorEnd(t *testing.T) {
 		t.Errorf("got %q, want %q", got, want)
 	}
 }
+
+const methodSrc = `package p
+
+import "strings"
+
+const max = 10
+
+var _ = strings.ToUpper // the directives do not use the import
+
+type impl struct{ priv int }
+
+func (*impl) Read([]byte, int) (int, error) { return 0, nil }
+
+type Reader interface {
+	//dbc:require n <= len(p) && n < max
+	//dbc:ensure k >= 0 && err == nil
+	//dbc:require strings.HasPrefix(string(p), "x")
+	//dbc:require recv.(*impl).priv > 0
+	//dbc:require recv != nil
+	//dbc:require nosuch > 0
+	Read(p []byte, n int) (k int, err error)
+}
+
+type Buf[T comparable] interface {
+	//dbc:require x != *new(T) && recv.Get() == x
+	Put(x T)
+	Get() T
+}
+
+type R interface {
+	//dbc:require recv == 1
+	M(recv int)
+}
+
+func F(a int) {
+	before := 1
+	type L interface {
+		//dbc:require x < a+before
+		//dbc:require x < after
+		M(x int)
+	}
+	after := 2
+	_, _, _ = before, after, L(nil)
+}
+`
+
+func TestCheckMethodExpr(t *testing.T) {
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "a.go", methodSrc, parser.ParseComments)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tinfo := &types.Info{Defs: map[*ast.Ident]types.Object{}, Uses: map[*ast.Ident]types.Object{}, Scopes: map[ast.Node]*types.Scope{}}
+	pkg, err := (&types.Config{Importer: importer.Default()}).Check("p", fset, []*ast.File{f}, tinfo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pass := &analysis.Pass{Fset: fset, Files: []*ast.File{f}, Pkg: pkg, TypesInfo: tinfo}
+	in := New(fset, pass.Files, nil)
+	defined := make(map[types.Object]bool)
+	for _, obj := range tinfo.Defs {
+		defined[obj] = true
+	}
+	var got []string
+	ast.Inspect(f, func(n ast.Node) bool {
+		it, ok := n.(*ast.InterfaceType)
+		if !ok {
+			return true
+		}
+		for _, m := range it.Methods.List {
+			for _, d := range in.ForNode(m) {
+				e, err := ParseArgsExpr(d)
+				if err != nil {
+					t.Fatal(err)
+				}
+				info := &types.Info{Types: map[ast.Expr]types.TypeAndValue{}, Uses: map[*ast.Ident]types.Object{}}
+				res := "ok"
+				if err := CheckMethodExpr(pass, m, "recv", e, info); err != nil {
+					res = err.Error()
+				}
+				got = append(got, fmt.Sprintf("%s: %s", d.Args, res))
+				// Objects other than the receiver and package names are those of the package.
+				for id, obj := range info.Uses {
+					if _, ok := obj.(*types.PkgName); ok || obj.Name() == "recv" || obj.Parent() == types.Universe {
+						continue
+					}
+					if obj.Pkg() != pkg {
+						continue // e.g. strings.HasPrefix
+					}
+					// A method of the instantiated receiver is an instance.
+					if fn, ok := obj.(*types.Func); ok {
+						obj = fn.Origin()
+					}
+					if !defined[obj] {
+						t.Errorf("%s: %s is not an object of the package", d.Args, id.Name)
+					}
+				}
+			}
+		}
+		return true
+	})
+	want := []string{
+		"n <= len(p) && n < max: ok",
+		"k >= 0 && err == nil: ok",
+		`strings.HasPrefix(string(p), "x"): ok`,
+		"recv.(*impl).priv > 0: ok",
+		"recv != nil: ok",
+		"nosuch > 0: a.go:19:16: undefined: nosuch",
+		"x != *new(T) && recv.Get() == x: ok",
+		"recv == 1: ok", // the parameter hides the receiver
+		"x < a+before: ok",
+		"x < after: a.go:38:21: undefined: after",
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("got:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+
+	// Without a receiver name, recv is undefined.
+	m := f.Decls[5].(*ast.GenDecl).Specs[0].(*ast.TypeSpec).Type.(*ast.InterfaceType).Methods.List[0]
+	e, _ := parser.ParseExpr("recv != nil")
+	if err := CheckMethodExpr(pass, m, "", e, nil); err == nil || !strings.Contains(err.Error(), "undefined: recv") {
+		t.Errorf(`recv "": got %v, want undefined: recv`, err)
+	}
+	// Not a method.
+	if err := CheckMethodExpr(pass, &ast.Field{Type: &ast.Ident{Name: "int"}}, "", e, nil); err == nil {
+		t.Error("non-method: got nil, want error")
+	}
+}

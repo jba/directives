@@ -448,7 +448,8 @@ func (e *ParseError) Error() string { return e.Msg }
 //   - other statements: the beginning of the statement.
 //   - *ast.File: the file.
 //
-// For a struct field, use [CheckFieldExpr].
+// For a struct field, use [CheckFieldExpr]; for an interface method, use
+// [CheckMethodExpr].
 func CheckExpr(pass *analysis.Pass, node ast.Node, expr ast.Expr, info *types.Info) error {
 	pos, err := scopePos(node)
 	if err != nil {
@@ -499,7 +500,7 @@ func scopePos(node ast.Node) (token.Pos, error) {
 	case *ast.File:
 		return n.Name.Pos(), nil
 	case *ast.Field:
-		return token.NoPos, fmt.Errorf("CheckExpr: use CheckFieldExpr for a struct field")
+		return token.NoPos, fmt.Errorf("CheckExpr: use CheckFieldExpr for a struct field or CheckMethodExpr for an interface method")
 	}
 	return token.NoPos, fmt.Errorf("CheckExpr: unsupported node type %T", node)
 }
@@ -647,4 +648,86 @@ func validTool(tool string) bool {
 		}
 	}
 	return true
+}
+
+// CheckMethodExpr type-checks expr, an expression in a directive associated
+// with method, a method in an interface type. It returns the result of
+// [types.CheckExpr], which records type information in info, if it is not
+// nil. As with [CheckExpr], the positions in expr should be those of the
+// source.
+//
+// The expression sees the method's parameters and named results, the type
+// parameters of the type declaring the interface, if it is generic, and
+// everything else in scope where the interface appears: for an interface
+// type in a function, the local declarations that precede it, and then the
+// file's imports, the package-level declarations and the universe.
+//
+// If recv is not "", a variable named recv denotes the method's receiver.
+// Its type is that of the interface: the named type declaring it,
+// instantiated with its own type parameters if it is generic, or the
+// interface type itself. A parameter or result named recv hides it.
+//
+// Go does not let a name in an interface method's signature be referred to
+// from any position, so [types.CheckExpr] cannot see the parameters at any
+// position in the package. Instead, CheckMethodExpr checks expr in a package
+// with the same path as pass.Pkg, whose package scope holds the visible
+// objects. (Packages with the same path are the same package to
+// go/types, so unexported names are accessible.) As a result, the objects that
+// info.Uses records for the receiver and for package names are not those of
+// pass.TypesInfo. Every other object is.
+func CheckMethodExpr(pass *analysis.Pass, method *ast.Field, recv string, expr ast.Expr, info *types.Info) error {
+	ft, ok := method.Type.(*ast.FuncType)
+	if !ok || len(method.Names) != 1 {
+		return fmt.Errorf("CheckMethodExpr: not an interface method")
+	}
+	sig := pass.TypesInfo.Scopes[ft]
+	fn, _ := pass.TypesInfo.Defs[method.Names[0]].(*types.Func)
+	if sig == nil || fn == nil {
+		return fmt.Errorf("CheckMethodExpr: no type information for method %s", method.Names[0].Name)
+	}
+	pkg := types.NewPackage(pass.Pkg.Path(), pass.Pkg.Name())
+	scope := pkg.Scope()
+	// Insert keeps the first object of each name, so inner scopes, which are
+	// visited first, hide outer ones. It does not change the parent of an
+	// object that has one, as all these objects do.
+	insert := func(s *types.Scope, local bool) {
+		for _, name := range s.Names() {
+			obj := s.Lookup(name)
+			if local && obj.Pos() >= method.Pos() {
+				continue // declared after the interface
+			}
+			if pn, ok := obj.(*types.PkgName); ok {
+				// The type checker requires that a package name
+				// belong to the package being checked.
+				obj = types.NewPkgName(pn.Pos(), pkg, pn.Name(), pn.Imported())
+			}
+			scope.Insert(obj)
+		}
+	}
+	insert(sig, false)
+	if recv != "" {
+		scope.Insert(types.NewVar(method.Names[0].Pos(), pkg, recv, recvType(fn)))
+	}
+	for s := sig.Parent(); s != nil && s != types.Universe; s = s.Parent() {
+		// Function-local scopes are below the file scope.
+		local := s != pass.Pkg.Scope() && s.Parent() != pass.Pkg.Scope()
+		insert(s, local)
+	}
+	return types.CheckExpr(pass.Fset, pkg, token.NoPos, expr, info)
+}
+
+// recvType returns the type of the receiver of fn, an interface method,
+// instantiated with its own type parameters if it is generic.
+func recvType(fn *types.Func) types.Type {
+	t := fn.Signature().Recv().Type()
+	if n, ok := t.(*types.Named); ok && n.TypeParams().Len() > 0 && n.TypeArgs().Len() == 0 {
+		targs := make([]types.Type, n.TypeParams().Len())
+		for i := range targs {
+			targs[i] = n.TypeParams().At(i)
+		}
+		if inst, err := types.Instantiate(nil, n, targs, false); err == nil {
+			return inst
+		}
+	}
+	return t
 }
