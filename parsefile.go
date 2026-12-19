@@ -1,8 +1,11 @@
 package directives
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -84,6 +87,62 @@ func ParseFile(filename string) ([]Decl, error) {
 	}
 	if len(errs) > 0 {
 		return nil, fmt.Errorf("%s", strings.Join(errs, "\n"))
+	}
+	return decls, nil
+}
+
+// VetFile is the name of the files read by [ParseVets].
+const VetFile = "go.vet"
+
+// ParseVets reads the go.vet files in dir and its ancestors, up to and
+// including the nearest one containing a go.mod file (or, if there is none,
+// the root), with [ParseFile], and returns the declarations of their
+// directives lines. A declaration in a lower directory replaces those for
+// the same path in higher ones. The result holds the declarations of dir's
+// go.vet file first, in order, then those of its parent that are not
+// replaced, and so on.
+//
+// A missing go.vet file is not an error. If any file cannot be read or
+// parsed, ParseVets returns the errors of all of them.
+func ParseVets(dir string) ([]Decl, error) {
+	dir, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, err
+	}
+	var (
+		decls []Decl
+		seen  = make(map[string]bool) // paths declared in lower directories
+		errs  []error
+	)
+	for {
+		fds, err := ParseFile(filepath.Join(dir, VetFile))
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+		case err != nil:
+			errs = append(errs, err)
+		default:
+			var here []string
+			for _, d := range fds {
+				if !seen[d.Path] {
+					decls = append(decls, d)
+					here = append(here, d.Path)
+				}
+			}
+			for _, p := range here {
+				seen[p] = true
+			}
+		}
+		if _, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil {
+			break
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
+		}
+		dir = parent
+	}
+	if len(errs) > 0 {
+		return nil, errors.Join(errs...)
 	}
 	return decls, nil
 }

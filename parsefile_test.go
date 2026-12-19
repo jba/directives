@@ -92,3 +92,58 @@ directives example.com/alone
 		t.Error("missing: got nil error")
 	}
 }
+
+func TestParseVets(t *testing.T) {
+	root := t.TempDir()
+	write := func(rel, s string) {
+		p := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o777); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(s), 0o666); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Above the module: not read.
+	write("go.vet", "directives above example.com/above\n")
+	write("m/go.mod", "module example.com/m\n")
+	write("m/go.vet", "module example.com/m\n\ndirectives a b example.com/x\ndirectives top example.com/top\nenable ./... example.com/check.Analyzer\n")
+	write("m/p/go.vet", "directives c example.com/x\n")
+	// m/p/q has no go.vet.
+	write("m/p/q/r/go.vet", "directives (\n\tr example.com/r\n\ttop2 example.com/top\n)\n")
+	if err := os.MkdirAll(filepath.Join(root, "m/p/q/r/s"), 0o777); err != nil {
+		t.Fatal(err)
+	}
+
+	eq := func(a, b []Decl) bool {
+		return slices.EqualFunc(a, b, func(x, y Decl) bool {
+			return x.Path == y.Path && slices.Equal(x.Prefixes, y.Prefixes)
+		})
+	}
+	for _, tc := range []struct {
+		dir  string
+		want []Decl
+	}{
+		{"m", []Decl{{[]string{"a", "b"}, "example.com/x"}, {[]string{"top"}, "example.com/top"}}},
+		{"m/p", []Decl{{[]string{"c"}, "example.com/x"}, {[]string{"top"}, "example.com/top"}}},
+		{"m/p/q/r/s", []Decl{
+			{[]string{"r"}, "example.com/r"},
+			{[]string{"top2"}, "example.com/top"},
+			{[]string{"c"}, "example.com/x"},
+		}},
+	} {
+		got, err := ParseVets(filepath.Join(root, tc.dir))
+		if err != nil {
+			t.Fatalf("%s: %v", tc.dir, err)
+		}
+		if !eq(got, tc.want) {
+			t.Errorf("%s: got %v, want %v", tc.dir, got, tc.want)
+		}
+	}
+
+	// Errors in any file are reported.
+	write("m/p/q/go.vet", "directives Bad example.com/y\n")
+	if _, err := ParseVets(filepath.Join(root, "m/p/q/r")); err == nil || !strings.Contains(err.Error(), "invalid directives line") {
+		t.Errorf("bad go.vet: got %v", err)
+	}
+}
