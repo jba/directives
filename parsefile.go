@@ -28,7 +28,7 @@ import (
 //
 // Other lines are ignored, as are the go.mod statements they form, unless
 // they are syntactically invalid. It is an error if a PREFIX is not a valid
-// tool name, if PATH is missing or empty, or if two lines have the same
+// tool name, if there is no PREFIX, if PATH is empty, or if two lines have the same
 // PATH.
 func ParseFile(filename string) ([]Decl, error) {
 	data, err := os.ReadFile(filename)

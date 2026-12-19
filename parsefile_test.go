@@ -34,7 +34,6 @@ directives sc lint honnef.co/go/tools
 directives (
 	cl gvisor.dev/gvisor/tools/checklocks
 	"q" "example.com/quoted" // comment
-	example.com/disabled
 )
 directive x example.com/old
 other stuff here
@@ -47,7 +46,6 @@ other stuff here
 		{[]string{"sc", "lint"}, "honnef.co/go/tools"},
 		{[]string{"cl"}, "gvisor.dev/gvisor/tools/checklocks"},
 		{[]string{"q"}, "example.com/quoted"},
-		{[]string{}, "example.com/disabled"},
 	}
 	if !eq(got, want) {
 		t.Errorf("got %v, want %v", got, want)
@@ -65,6 +63,7 @@ directives (
 	y Z example.com/y
 )
 directives other example.com/ok
+directives example.com/alone
 `)
 	_, err = ParseFile(bad)
 	if err == nil {
@@ -75,6 +74,7 @@ directives other example.com/ok
 		`bad:2: invalid directives line`,
 		`bad:5: invalid directives line`,
 		`bad:7: directives for example.com/ok repeats line 4`,
+		`bad:8: invalid directives line`,
 	} {
 		if !strings.Contains(err.Error(), w) {
 			t.Errorf("bad: error %q does not contain %q", err, w)

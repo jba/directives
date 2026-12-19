@@ -66,7 +66,8 @@ type Decl struct {
 //
 // The decls declare the prefixes of tools for [Inspector.FilterPath], for
 // paths that the package's //go:directives lines do not mention. If several
-// have the same Path, their Prefixes are combined. They may be nil.
+// have the same Path, their Prefixes are combined. A Decl with no Prefixes
+// has no effect. The decls may be nil.
 //
 // New records an error for each of the following:
 //   - A line comment that begins with "//tool:", where tool is a valid tool
@@ -86,15 +87,14 @@ func New(fset *token.FileSet, files []*ast.File, decls []Decl) *Inspector {
 	in := &Inspector{fset: fset, files: files, decls: make(map[string][]string), pkg: make(map[string][]string)}
 	for _, d := range decls {
 		ps := in.decls[d.Path]
-		if ps == nil {
-			ps = []string{} // a Decl may declare no prefixes
-		}
 		for _, p := range d.Prefixes {
 			if !slices.Contains(ps, p) {
 				ps = append(ps, p)
 			}
 		}
-		in.decls[d.Path] = ps
+		if len(ps) > 0 {
+			in.decls[d.Path] = ps
+		}
 	}
 	for _, f := range files {
 		for _, g := range f.Comments {
@@ -209,9 +209,9 @@ func goDirectivesDecl(d ast.Directive) (prefixes []string, path string, ok bool)
 
 // declArgs splits the arguments of a directives line, PREFIX... PATH,
 // into the deduplicated prefixes and the path. It reports false if there
-// is no path, the path is empty, or a prefix is not a valid tool name.
+// is no prefix, the path is empty, or a prefix is not a valid tool name.
 func declArgs(args []string) (prefixes []string, path string, ok bool) {
-	if len(args) == 0 || args[len(args)-1] == "" {
+	if len(args) < 2 || args[len(args)-1] == "" {
 		return nil, "", false
 	}
 	prefixes = []string{}
@@ -383,9 +383,8 @@ func (in *Inspector) Filter(a *analysis.Analyzer, defaultPrefix string, names ..
 // analyzers of a module, the module path. The line must precede the package
 // clause of a file, and applies to every file of the package. It
 // establishes all the prefixes of the tool: FilterPath keeps exactly the
-// directives whose Tool is one of the PREFIXes, in any file. With no
-// PREFIX, it disables the tool's directives. Several tools may share a
-// prefix. Lines in different files may repeat a PATH only with the same
+// directives whose Tool is one of the PREFIXes, in any file. There must be
+// at least one PREFIX. Several tools may share a prefix. Lines in different files may repeat a PATH only with the same
 // prefixes.
 //
 // If no //go:directives line mentions path, the declarations passed to [New]

@@ -1254,8 +1254,8 @@ func TestPackageDirectives(t *testing.T) {
 		// different prefixes are. A malformed directive uses its prefix.
 		"b.go": "//go:directives x2 unused sh example.com/x\n//go:directives sh bad example.com/y\n//go:directives other example.com/x\n\npackage p\n\n//x2:b\n//bad:Upper\n//off:b\nfunc B() {}\n",
 		"c.go": "//go:directives bad sh example.com/y\n\npackage p\n\n//sh:c\n//x2:c\n//other:c\nfunc C() {}\n",
-		// A line with no prefixes disables a tool.
-		"d.go": "//go:directives example.com/disabled\n\npackage p\n\n//def:d\n",
+		// A line with no prefixes is an error.
+		"d.go": "//go:directives example.com/w\n\npackage p\n\n//def:d\n",
 	}
 	fset := token.NewFileSet()
 	var astFiles []*ast.File
@@ -1267,7 +1267,8 @@ func TestPackageDirectives(t *testing.T) {
 		astFiles = append(astFiles, f)
 	}
 	// Decls passed to New for a path are replaced by the package's line.
-	in := New(fset, astFiles, []Decl{{[]string{"other"}, "example.com/x"}, {[]string{"def"}, "example.com/w"}})
+	// A Decl with no prefixes has no effect.
+	in := New(fset, astFiles, []Decl{{[]string{"other"}, "example.com/x"}, {[]string{"def"}, "example.com/w"}, {nil, "example.com/v"}})
 	tools := func(in *Inspector) []string {
 		var s []string
 		for d := range in.All() {
@@ -1282,8 +1283,8 @@ func TestPackageDirectives(t *testing.T) {
 		{"example.com/x", []string{"sh:a", "x2:b", "sh:c", "x2:c"}},
 		{"example.com/y", []string{"sh:a", "sh:c"}},
 		{"example.com/z", []string{"off:b"}},
-		{"example.com/w", []string{"def:d"}}, // from the Decls
-		{"example.com/disabled", nil},
+		{"example.com/w", []string{"def:d"}},    // from the Decls
+		{"example.com/v", []string{"def:d"}},    // the default
 		{"example.com/none", []string{"def:d"}}, // the default
 	} {
 		if got := tools(in.FilterPath(tc.path, "def")); !slices.Equal(got, tc.want) {
@@ -1300,5 +1301,9 @@ func TestPackageDirectives(t *testing.T) {
 	want = []string{`b.go:8: malformed directive "//bad:Upper"`}
 	if got := errStrings(in.FilterPath("example.com/y", "def")); !slices.Equal(got, want) {
 		t.Errorf("y errors: got %q, want %q", got, want)
+	}
+	want = []string{`d.go:1: invalid //go:directives: want //go:directives PREFIX... PATH`}
+	if got := errStrings(in.FilterPath("example.com/w", "def")); !slices.Equal(got, want) {
+		t.Errorf("w errors: got %q, want %q", got, want)
 	}
 }
