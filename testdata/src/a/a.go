@@ -1,4 +1,4 @@
-//go:directive chk github.com/jba/directives
+//go:directives chk github.com/jba/directives
 
 package a
 

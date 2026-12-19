@@ -111,15 +111,15 @@ func TestNew(t *testing.T) {
 }
 
 func TestErrors(t *testing.T) {
-	const src = `//go:directive chk
-//go:directive Bad x
-//go:directive chk "unterminated
-//go:directive chk a b
-//go:directive chk ok
+	const src = `//go:directives
+//go:directives Bad x
+//go:directives chk "unterminated
+//go:directives chk a b
+//go:directives chk ok
 
 package p
 
-//go:directive late x
+//go:directives late x
 //chk:   bad args
 //chk:Upper
 //http://example.com
@@ -135,11 +135,11 @@ func F() {}
 	}
 	in := New(fset, []*ast.File{f}, nil)
 	want := []string{
-		`a.go:1: invalid //go:directive: want //go:directive PREFIX PATH`,
-		`a.go:2: invalid //go:directive: want //go:directive PREFIX PATH`,
-		`a.go:3: invalid //go:directive: `,
-		`a.go:4: invalid //go:directive: want //go:directive PREFIX PATH`,
-		`a.go:9: //go:directive must precede the package clause`,
+		`a.go:1: invalid //go:directives: want //go:directives PREFIX... PATH`,
+		`a.go:2: invalid //go:directives: want //go:directives PREFIX... PATH`,
+		`a.go:3: invalid //go:directives: `,
+		`a.go:4: //go:directives declares prefix "a", which no directive in the package uses`,
+		`a.go:9: //go:directives must precede the package clause`,
 		`a.go:10: malformed directive "//chk:   bad args"`,
 		`a.go:11: malformed directive "//chk:Upper"`,
 		`a.go:12: malformed directive "//http://example.com"`,
@@ -158,8 +158,8 @@ func F() {}
 	if !errors.As(in.Errors()[3], &e0) || !errors.As(in.Errors()[5], &e9) {
 		t.Fatal("errors are not *Error")
 	}
-	if e0.Path != "a" || e0.Tool != "" || e0.Position.Line != 4 || fset.Position(e0.Pos).Line != 4 {
-		t.Errorf("//go:directive chk a b: got %+v", e0)
+	if e0.Path != "b" || e0.Tool != "" || e0.Position.Line != 4 || fset.Position(e0.Pos).Line != 4 {
+		t.Errorf("//go:directives chk a b: got %+v", e0)
 	}
 	if e9.Tool != "chk" || e9.Path != "" || e9.Msg != `malformed directive "//chk:   bad args"` {
 		t.Errorf("//chk:   bad args: got %+v", e9)
@@ -169,12 +169,12 @@ func F() {}
 		t.Error("Errors returned different slices")
 	}
 	// Malformed directives are not directives. (A misplaced
-	// //go:directive is still a directive.)
+	// //go:directives is still a directive.)
 	var names []string
 	for _, d := range in.ForNode(f.Decls[0]) {
 		names = append(names, d.Tool+":"+d.Name)
 	}
-	if want := []string{"go:directive", "chk:fine"}; !slices.Equal(names, want) {
+	if want := []string{"go:directives", "chk:fine"}; !slices.Equal(names, want) {
 		t.Errorf("ForNode: got %v, want %v", names, want)
 	}
 	// A filtered Inspector keeps the malformed directives of its prefixes.
@@ -235,9 +235,8 @@ func TestFuncPkgPath(t *testing.T) {
 func TestFilter(t *testing.T) {
 	files := map[string]string{
 		// Declares chk and xyz for this package's analyzers; other is for another.
-		"a.go": `//go:directive chk ` + thisPath + `
-//go:directive xyz ` + thisPath + `
-//go:directive other golang.org/x/tools/go/analysis/passes/inspect
+		"a.go": `//go:directives chk xyz ` + thisPath + `
+//go:directives other golang.org/x/tools/go/analysis/passes/inspect
 
 package p
 
@@ -250,7 +249,7 @@ func A() {}
 `,
 		// Declares only for another analyzer. The declarations of a.go
 		// and e.go apply to the whole package, so the default prefix does not.
-		"b.go": `//go:directive other golang.org/x/tools/go/analysis/passes/inspect
+		"b.go": `//go:directives other golang.org/x/tools/go/analysis/passes/inspect
 
 package p
 
@@ -258,7 +257,7 @@ package p
 //def:b2
 func B() {}
 `,
-		// No //go:directive: those of the package apply.
+		// No //go:directives: those of the package apply.
 		"c.go": `package p
 
 type T struct {
@@ -266,10 +265,10 @@ type T struct {
 	X int //chk:c2
 }
 `,
-		// Invalid //go:directive lines are ignored (and are errors).
-		"d.go": `//go:directive chk
-//go:directive Bad ` + thisPath + `
-//go:directive chk "unterminated
+		// Invalid //go:directives lines are ignored (and are errors).
+		"d.go": `//go:directives chk ""
+//go:directives Bad ` + thisPath + `
+//go:directives chk "unterminated
 
 package p
 
@@ -277,8 +276,8 @@ package p
 //def:d2
 var V int
 `,
-		// Arguments may be quoted.
-		"e.go": `//go:directive "chk" "` + thisPath + `"
+		// Arguments may be quoted. A repeated line must have the same prefixes.
+		"e.go": `//go:directives "xyz" chk "` + thisPath + `"
 
 package p
 
@@ -302,7 +301,7 @@ var W int
 
 	got := describe(fset, astFiles, out)
 	want := []string{
-		"a.go:12:1 *ast.FuncDecl chk:a1() xyz:a3()",
+		"a.go:11:1 *ast.FuncDecl chk:a1() xyz:a3()",
 		"b.go:7:1 *ast.FuncDecl chk:b1()",
 		"c.go:5:2 *ast.Field chk:c2()",
 		"d.go:9:1 *ast.GenDecl chk:d1()",
@@ -313,14 +312,14 @@ var W int
 	}
 	// The base Inspector has all the errors. The filtered one has the
 	// malformed chk directive in a.go, where chk is the analyzer's,
-	// and the invalid //go:directive whose PATH is the analyzer's.
+	// and the invalid //go:directives whose PATH is the analyzer's.
 	// (d.go:1 has no PATH, and d.go:3 cannot be parsed.)
 	if got := len(in.Errors()); got != 4 {
 		t.Errorf("base Inspector has %d errors, want 4: %v", got, in.Errors())
 	}
 	wantErrs := []string{
-		`a.go:11: malformed directive "//chk: malformed"`,
-		`d.go:2: invalid //go:directive: want //go:directive PREFIX PATH`,
+		`a.go:10: malformed directive "//chk: malformed"`,
+		`d.go:2: invalid //go:directives: want //go:directives PREFIX... PATH`,
 	}
 	if got := errStrings(out); !slices.Equal(got, wantErrs) {
 		t.Errorf("Errors: got %q, want %q", got, wantErrs)
@@ -338,7 +337,7 @@ var W int
 		t.Errorf("inspect.Analyzer: unexpected errors %v", errs)
 	}
 	want = []string{
-		"a.go:12:1 *ast.FuncDecl other:a4()",
+		"a.go:11:1 *ast.FuncDecl other:a4()",
 	}
 	if !slices.Equal(got, want) {
 		t.Errorf("inspect.Analyzer: got:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
@@ -368,7 +367,7 @@ func describe(fset *token.FileSet, files []*ast.File, in *Inspector) []string {
 
 func TestDecls(t *testing.T) {
 	files := map[string]string{
-		// No //go:directive: the decls apply.
+		// No //go:directives: the decls apply.
 		"a.go": `package p
 
 //ini:a1
@@ -377,8 +376,8 @@ func TestDecls(t *testing.T) {
 //zzz:a4
 func A() {}
 `,
-		// A //go:directive for this analyzer adds to them, in every file.
-		"b.go": `//go:directive own ` + thisPath + `
+		// A //go:directives for this analyzer replaces them, in every file.
+		"b.go": `//go:directives own ` + thisPath + `
 
 package p
 
@@ -387,8 +386,8 @@ package p
 //def:b3
 func B() {}
 `,
-		// A //go:directive for another analyzer does not.
-		"c.go": `//go:directive zzz example.com/other
+		// A //go:directives for another analyzer does not.
+		"c.go": `//go:directives zzz example.com/other
 
 package p
 
@@ -414,27 +413,31 @@ func C() {}
 		}
 	}
 
-	// Without decls, the package's //go:directive applies to every file,
+	// Without decls, the package's //go:directives applies to every file,
 	// so the default prefix does not apply.
 	check("no decls", New(fset, astFiles, nil), []string{
 		"b.go:8:1 *ast.FuncDecl own:b2()",
 	})
 
 	decls := []Decl{
-		{"ini", thisPath},
-		{"two", thisPath},
-		{"zzz", "example.com/other"}, // for another analyzer
+		{[]string{"ini"}, thisPath},
+		{[]string{"two"}, thisPath}, // combined with the previous
+		{[]string{"zzz"}, "example.com/other"},
 	}
+	// The package's //go:directives for this analyzer takes precedence.
 	check("decls", New(fset, astFiles, decls), []string{
+		"b.go:8:1 *ast.FuncDecl own:b2()",
+	})
+	// Without it, the decls apply to every file.
+	check("decls only", New(fset, []*ast.File{astFiles[0], astFiles[2]}, decls), []string{
 		"a.go:7:1 *ast.FuncDecl ini:a1() two:a2()",
-		"b.go:8:1 *ast.FuncDecl ini:b1() own:b2()",
 		"c.go:7:1 *ast.FuncDecl ini:c1()",
 	})
 }
 
 func TestFilterNilAnalyzer(t *testing.T) {
-	const src = `//go:directive own ` + thisPath + `
-//go:directive "bad
+	const src = `//go:directives own ` + thisPath + `
+//go:directives "bad
 
 package p
 
@@ -449,9 +452,9 @@ func A() {}
 	if err != nil {
 		t.Fatal(err)
 	}
-	in := New(fset, []*ast.File{f}, []Decl{{"ini", thisPath}})
+	in := New(fset, []*ast.File{f}, []Decl{{[]string{"ini"}, thisPath}})
 
-	// //go:directive lines and decls are ignored, and so are their errors.
+	// //go:directives lines and decls are ignored, and so are their errors.
 	out := in.Filter(nil, "def")
 
 	got := describe(fset, []*ast.File{f}, out)
@@ -521,7 +524,7 @@ type T struct {
 
 // reporter reports, as a fact on each declared object, the directives meant
 // for it, using Analyzer's result. Its Run is in this package, so the
-// //go:directive in testdata/src/a selects the chk prefix.
+// //go:directives in testdata/src/a selects the chk prefix.
 var reporter = &analysis.Analyzer{
 	Name:      "reporter",
 	Doc:       "test",
@@ -981,9 +984,9 @@ type T struct {
 }
 
 func TestFilterPath(t *testing.T) {
-	const src = `//go:directive sc honnef.co/go/tools
-//go:directive bad
-//go:directive x honnef.co/go/tools/more
+	const src = `//go:directives sc honnef.co/go/tools
+//go:directives bad
+//go:directives x honnef.co/go/tools/more
 
 package p
 
@@ -1008,7 +1011,7 @@ func A() {}
 	}
 	in := New(fset, files, nil)
 
-	// The //go:directive for the path selects sc; matching is exact,
+	// The //go:directives for the path selects sc; matching is exact,
 	// so x (declared for a longer path) is not selected.
 	out := in.FilterPath("honnef.co/go/tools", "lint")
 	if got, want := names(out), []string{"sc:ignore"}; !slices.Equal(got, want) {
@@ -1023,17 +1026,17 @@ func A() {}
 		t.Errorf("other path: got %v, want %v", got, want)
 	}
 
-	// "" ignores //go:directive lines, like Filter(nil, ...).
+	// "" ignores //go:directives lines, like Filter(nil, ...).
 	if got, want := names(in.FilterPath("", "sc")), names(in.Filter(nil, "sc")); !slices.Equal(got, want) {
 		t.Errorf(`FilterPath(""): got %v, want %v`, got, want)
 	}
 
-	// Decls passed to New apply when a file has no //go:directive for the path.
+	// Decls passed to New apply when a file has no //go:directives for the path.
 	g, err := parser.ParseFile(fset, "b.go", "package p\n\n//lint:a\n//dc:b\nvar V int\n", parser.ParseComments)
 	if err != nil {
 		t.Fatal(err)
 	}
-	in = New(fset, []*ast.File{g}, []Decl{{"dc", "honnef.co/go/tools"}})
+	in = New(fset, []*ast.File{g}, []Decl{{[]string{"dc"}, "honnef.co/go/tools"}})
 	if got, want := names(in.FilterPath("honnef.co/go/tools", "lint")), []string{"dc:b"}; !slices.Equal(got, want) {
 		t.Errorf("decls: got %v, want %v", got, want)
 	}
@@ -1046,7 +1049,7 @@ func TestAnalyzerRunDespiteErrors(t *testing.T) {
 }
 
 func TestFilterPathNames(t *testing.T) {
-	const src = `//go:directive cl example.com/tool
+	const src = `//go:directives cl example.com/tool
 
 package p
 
@@ -1093,7 +1096,7 @@ var W int
 }
 
 func TestErrorEnd(t *testing.T) {
-	const src = "//go:directive bad\n\npackage p\n\n//chk:Bad stuff\n//chk:nope arg\nvar V int\n"
+	const src = "//go:directives Bad x\n\npackage p\n\n//chk:Bad stuff\n//chk:nope arg\nvar V int\n"
 	fset := token.NewFileSet()
 	f, err := parser.ParseFile(fset, "a.go", src, parser.ParseComments)
 	if err != nil {
@@ -1109,7 +1112,7 @@ func TestErrorEnd(t *testing.T) {
 	for _, e := range New(fset, []*ast.File{f}, nil).Errors() {
 		got = append(got, text(e))
 	}
-	want := []string{"//chk:Bad stuff", "//chk:nope arg", "//go:directive bad", "//chk:Bad stuff"}
+	want := []string{"//chk:Bad stuff", "//chk:nope arg", "//go:directives Bad x", "//chk:Bad stuff"}
 	if !slices.Equal(got, want) {
 		t.Errorf("got %q, want %q", got, want)
 	}
@@ -1245,10 +1248,14 @@ func TestCheckMethodExpr(t *testing.T) {
 
 func TestPackageDirectives(t *testing.T) {
 	files := map[string]string{
-		// Two tools share the prefix sh; tool x has two prefixes.
-		"a.go": "//go:directive sh example.com/x\n//go:directive unused example.com/x\n\npackage p\n\n//sh:a\nfunc A() {}\n",
-		"b.go": "//go:directive sh example.com/y\n//go:directive x2 example.com/x\n//go:directive bad example.com/y\n\npackage p\n\n//x2:b\n//bad:Upper\nfunc B() {}\n",
-		"c.go": "package p\n\n//sh:c\n//x2:c\nfunc C() {}\n",
+		// x has two prefixes; it shares sh with y. unused is unused.
+		"a.go": "//go:directives sh x2 unused example.com/x\n//go:directives off example.com/z\n\npackage p\n\n//sh:a\nfunc A() {}\n",
+		// Repeating a line with the same prefixes is not a conflict;
+		// different prefixes are. A malformed directive uses its prefix.
+		"b.go": "//go:directives x2 unused sh example.com/x\n//go:directives sh bad example.com/y\n//go:directives other example.com/x\n\npackage p\n\n//x2:b\n//bad:Upper\n//off:b\nfunc B() {}\n",
+		"c.go": "//go:directives bad sh example.com/y\n\npackage p\n\n//sh:c\n//x2:c\n//other:c\nfunc C() {}\n",
+		// A line with no prefixes disables a tool.
+		"d.go": "//go:directives example.com/disabled\n\npackage p\n\n//def:d\n",
 	}
 	fset := token.NewFileSet()
 	var astFiles []*ast.File
@@ -1259,7 +1266,8 @@ func TestPackageDirectives(t *testing.T) {
 		}
 		astFiles = append(astFiles, f)
 	}
-	in := New(fset, astFiles, nil)
+	// Decls passed to New for a path are replaced by the package's line.
+	in := New(fset, astFiles, []Decl{{[]string{"other"}, "example.com/x"}, {[]string{"def"}, "example.com/w"}})
 	tools := func(in *Inspector) []string {
 		var s []string
 		for d := range in.All() {
@@ -1267,15 +1275,25 @@ func TestPackageDirectives(t *testing.T) {
 		}
 		return s
 	}
-	if got, want := tools(in.FilterPath("example.com/x", "def")), []string{"sh:a", "x2:b", "sh:c", "x2:c"}; !slices.Equal(got, want) {
-		t.Errorf("x: got %v, want %v", got, want)
+	for _, tc := range []struct {
+		path string
+		want []string
+	}{
+		{"example.com/x", []string{"sh:a", "x2:b", "sh:c", "x2:c"}},
+		{"example.com/y", []string{"sh:a", "sh:c"}},
+		{"example.com/z", []string{"off:b"}},
+		{"example.com/w", []string{"def:d"}}, // from the Decls
+		{"example.com/disabled", nil},
+		{"example.com/none", []string{"def:d"}}, // the default
+	} {
+		if got := tools(in.FilterPath(tc.path, "def")); !slices.Equal(got, tc.want) {
+			t.Errorf("%s: got %v, want %v", tc.path, got, tc.want)
+		}
 	}
-	if got, want := tools(in.FilterPath("example.com/y", "def")), []string{"sh:a", "sh:c"}; !slices.Equal(got, want) {
-		t.Errorf("y: got %v, want %v", got, want)
+	want := []string{
+		`a.go:1: //go:directives declares prefix "unused", which no directive in the package uses`,
+		`b.go:3: //go:directives for example.com/x conflicts with the one at a.go:1:1`,
 	}
-	// A prefix that no directive uses is an error, for its path. A prefix
-	// used only by a malformed directive (bad) is used.
-	want := []string{`a.go:2: //go:directive declares prefix "unused", which no directive in the package uses`}
 	if got := errStrings(in.FilterPath("example.com/x", "def")); !slices.Equal(got, want) {
 		t.Errorf("x errors: got %q, want %q", got, want)
 	}

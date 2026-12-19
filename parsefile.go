@@ -3,6 +3,7 @@ package directives
 import (
 	"fmt"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -10,24 +11,25 @@ import (
 )
 
 // ParseFile reads the named file, which has the syntax of a go.mod file,
-// and returns the declarations of its directive lines, in order:
+// and returns the declarations of its directives lines, in order:
 //
-//	directive PREFIX PATH
+//	directives PREFIX... PATH
 //
 // or, as in go.mod, a block:
 //
-//	directive (
-//		PREFIX PATH
-//		PREFIX PATH
+//	directives (
+//		PREFIX... PATH
+//		PREFIX... PATH
 //	)
 //
-// Each declares that PREFIX is a directive prefix of the tool identified by
-// PATH, like a //go:directive line in a Go file (see [Inspector.FilterPath]).
-// The result can be passed to [New]. PREFIX and PATH may be quoted.
+// Each establishes the prefixes of the tool identified by PATH, like a
+// //go:directives line in a Go file (see [Inspector.FilterPath]). The
+// result can be passed to [New]. PREFIXes and PATH may be quoted.
 //
 // Other lines are ignored, as are the go.mod statements they form, unless
-// they are syntactically invalid. It is an error if PREFIX is not a valid
-// tool name or PATH is empty.
+// they are syntactically invalid. It is an error if a PREFIX is not a valid
+// tool name, if PATH is missing or empty, or if two lines have the same
+// PATH.
 func ParseFile(filename string) ([]Decl, error) {
 	data, err := os.ReadFile(filename)
 	if err != nil {
@@ -39,24 +41,43 @@ func ParseFile(filename string) ([]Decl, error) {
 	}
 	var decls []Decl
 	var errs []string
+	seen := make(map[string]int) // line of each path
 	add := func(line *modfile.Line, args []string) {
-		d, err := parseDecl(args)
-		if err != nil {
-			errs = append(errs, fmt.Sprintf("%s:%d: %v", filename, line.Start.Line, err))
+		errorf := func(format string, args ...any) {
+			errs = append(errs, fmt.Sprintf("%s:%d: ", filename, line.Start.Line)+fmt.Sprintf(format, args...))
+		}
+		for i, a := range args {
+			if strings.HasPrefix(a, `"`) || strings.HasPrefix(a, "`") {
+				u, err := strconv.Unquote(a)
+				if err != nil {
+					errorf("invalid quoted string %s", a)
+					return
+				}
+				args[i] = u
+			}
+		}
+		prefixes, path, ok := declArgs(args)
+		if !ok {
+			errorf("invalid directives line: want directives PREFIX... PATH")
 			return
 		}
-		decls = append(decls, d)
+		if l, ok := seen[path]; ok {
+			errorf("directives for %s repeats line %d", path, l)
+			return
+		}
+		seen[path] = line.Start.Line
+		decls = append(decls, Decl{Prefixes: prefixes, Path: path})
 	}
 	for _, stmt := range f.Syntax.Stmt {
 		switch x := stmt.(type) {
 		case *modfile.Line:
-			if len(x.Token) > 0 && x.Token[0] == "directive" {
-				add(x, x.Token[1:])
+			if len(x.Token) > 0 && x.Token[0] == "directives" {
+				add(x, slices.Clone(x.Token[1:]))
 			}
 		case *modfile.LineBlock:
-			if len(x.Token) == 1 && x.Token[0] == "directive" {
+			if len(x.Token) == 1 && x.Token[0] == "directives" {
 				for _, l := range x.Line {
-					add(l, l.Token)
+					add(l, slices.Clone(l.Token))
 				}
 			}
 		}
@@ -65,29 +86,4 @@ func ParseFile(filename string) ([]Decl, error) {
 		return nil, fmt.Errorf("%s", strings.Join(errs, "\n"))
 	}
 	return decls, nil
-}
-
-// parseDecl parses the arguments of a directive line.
-func parseDecl(args []string) (Decl, error) {
-	if len(args) != 2 {
-		return Decl{}, fmt.Errorf("invalid directive line: want directive PREFIX PATH")
-	}
-	var unq [2]string
-	for i, a := range args {
-		if strings.HasPrefix(a, `"`) || strings.HasPrefix(a, "`") {
-			u, err := strconv.Unquote(a)
-			if err != nil {
-				return Decl{}, fmt.Errorf("invalid quoted string %s", a)
-			}
-			a = u
-		}
-		unq[i] = a
-	}
-	if !validTool(unq[0]) {
-		return Decl{}, fmt.Errorf("invalid directive prefix %q", unq[0])
-	}
-	if unq[1] == "" {
-		return Decl{}, fmt.Errorf("empty directive path")
-	}
-	return Decl{Prefix: unq[0], Path: unq[1]}, nil
 }

@@ -17,6 +17,11 @@ func TestParseFile(t *testing.T) {
 		}
 		return p
 	}
+	eq := func(a, b []Decl) bool {
+		return slices.EqualFunc(a, b, func(x, y Decl) bool {
+			return x.Path == y.Path && slices.Equal(x.Prefixes, y.Prefixes)
+		})
+	}
 
 	good := write("good", `// Directive prefixes.
 module example.com/m
@@ -25,12 +30,13 @@ go 1.27
 
 require example.com/dep v1.0.0
 
-directive sc honnef.co/go/tools
-directive (
+directives sc lint honnef.co/go/tools
+directives (
 	cl gvisor.dev/gvisor/tools/checklocks
 	"q" "example.com/quoted" // comment
+	example.com/disabled
 )
-directive lint honnef.co/go/tools
+directive x example.com/old
 other stuff here
 `)
 	got, err := ParseFile(good)
@@ -38,37 +44,37 @@ other stuff here
 		t.Fatal(err)
 	}
 	want := []Decl{
-		{"sc", "honnef.co/go/tools"},
-		{"cl", "gvisor.dev/gvisor/tools/checklocks"},
-		{"q", "example.com/quoted"},
-		{"lint", "honnef.co/go/tools"},
+		{[]string{"sc", "lint"}, "honnef.co/go/tools"},
+		{[]string{"cl"}, "gvisor.dev/gvisor/tools/checklocks"},
+		{[]string{"q"}, "example.com/quoted"},
+		{[]string{}, "example.com/disabled"},
 	}
-	if !slices.Equal(got, want) {
+	if !eq(got, want) {
 		t.Errorf("got %v, want %v", got, want)
 	}
 
-	// Only directive lines, no module line.
-	if got, err := ParseFile(write("bare", "directive x example.com/x\n")); err != nil || !slices.Equal(got, []Decl{{"x", "example.com/x"}}) {
+	// Only directives lines, no module line.
+	if got, err := ParseFile(write("bare", "directives x y example.com/x\n")); err != nil || !eq(got, []Decl{{[]string{"x", "y"}, "example.com/x"}}) {
 		t.Errorf("bare: got %v, %v", got, err)
 	}
 
-	bad := write("bad", `directive Bad example.com/x
-directive x
-directive (
+	bad := write("bad", `directives Bad example.com/x
+directives ok ""
+directives (
 	ok example.com/ok
-	y a b
+	y Z example.com/y
 )
-directive z ""
+directives other example.com/ok
 `)
 	_, err = ParseFile(bad)
 	if err == nil {
 		t.Fatal("bad: got nil error")
 	}
 	for _, w := range []string{
-		`bad:1: invalid directive prefix "Bad"`,
-		`bad:2: invalid directive line`,
-		`bad:5: invalid directive line`,
-		`bad:7: empty directive path`,
+		`bad:1: invalid directives line`,
+		`bad:2: invalid directives line`,
+		`bad:5: invalid directives line`,
+		`bad:7: directives for example.com/ok repeats line 4`,
 	} {
 		if !strings.Contains(err.Error(), w) {
 			t.Errorf("bad: error %q does not contain %q", err, w)
@@ -79,7 +85,7 @@ directive z ""
 	}
 
 	// Syntax errors.
-	if _, err := ParseFile(write("syntax", "directive (\n")); err == nil {
+	if _, err := ParseFile(write("syntax", "directives (\n")); err == nil {
 		t.Error("syntax: got nil error")
 	}
 	if _, err := ParseFile(filepath.Join(dir, "missing")); err == nil {
