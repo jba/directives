@@ -43,7 +43,7 @@ type Inspector struct {
 	fset  *token.FileSet
 	files []*ast.File
 	dirs  []ast.Directive // sorted by position
-	decls []Decl          // passed to New
+	decls []Decl          // passed to New, then those of //go:directive lines
 	errs  []*Error        // sorted by position; see Errors
 
 	// Built together by the first call to ForNode or Node.
@@ -62,8 +62,8 @@ type Decl struct {
 // New returns an Inspector for the directives of all tools in files,
 // which must have been parsed with [parser.ParseComments] into fset.
 //
-// The decls are the initial prefix declarations used by [Inspector.Filter]
-// for every file. They may be nil.
+// The decls are prefix declarations used by [Inspector.FilterPath] in
+// addition to those of the package's //go:directive lines. They may be nil.
 //
 // New records an error for each of the following:
 //   - A line comment that begins with "//tool:", where tool is a valid tool
@@ -71,7 +71,9 @@ type Decl struct {
 //     "//tool: name" and "//tool:Name" are malformed. A malformed directive
 //     is not otherwise part of the Inspector.
 //   - A //go:directive that does not precede the package clause, or that
-//     does not have the form described at [Inspector.Filter].
+//     does not have the form described at [Inspector.FilterPath].
+//   - A //go:directive whose PREFIX is not the tool of any directive,
+//     well-formed or malformed, in the files.
 //
 // See [Inspector.Errors].
 func New(fset *token.FileSet, files []*ast.File, decls []Decl) *Inspector {
@@ -87,7 +89,7 @@ func New(fset *token.FileSet, files []*ast.File, decls []Decl) *Inspector {
 					continue
 				}
 				in.dirs = append(in.dirs, d)
-				if d.Tool == "go" && d.Name == "directive" {
+				if isGoDirective(d) {
 					in.checkGoDirective(d, c.Slash < f.Package)
 				}
 			}
@@ -95,12 +97,45 @@ func New(fset *token.FileSet, files []*ast.File, decls []Decl) *Inspector {
 	}
 	// Each file's comments are in order, but the files need not be.
 	slices.SortFunc(in.dirs, byPos)
+	in.packageDecls()
 	in.sortErrors()
 	return in
 }
 
+// packageDecls adds the declarations of the valid //go:directive lines
+// of in's files to in.decls, and records an error for each whose prefix
+// is not used in any file.
+func (in *Inspector) packageDecls() {
+	used := make(map[string]bool) // tools of directives and malformed directives
+	for _, d := range in.dirs {
+		if !isGoDirective(d) {
+			used[d.Tool] = true
+		}
+	}
+	for _, e := range in.errs {
+		if e.Tool != "" {
+			used[e.Tool] = true
+		}
+	}
+	for _, f := range in.files {
+		for _, d := range in.between(f.FileStart, f.Package) {
+			prefix, path, ok := goDirectiveDecl(d)
+			if !ok {
+				continue
+			}
+			in.decls = append(in.decls, Decl{Prefix: prefix, Path: path})
+			if !used[prefix] {
+				in.addError(&Error{Pos: d.Slash, End: d.End(), Path: path,
+					Msg: fmt.Sprintf("//go:directive declares prefix %q, which no directive in the package uses", prefix)})
+			}
+		}
+	}
+}
+
+func isGoDirective(d ast.Directive) bool { return d.Tool == "go" && d.Name == "directive" }
+
 // checkGoDirective records an error if the //go:directive d is invalid.
-// File-level directives precede the package clause.
+// A //go:directive must precede the package clause.
 func (in *Inspector) checkGoDirective(d ast.Directive, fileLevel bool) {
 	args, err := d.ParseArgs()
 	de := &Error{Pos: d.Slash, End: d.End()}
@@ -120,17 +155,17 @@ func (in *Inspector) checkGoDirective(d ast.Directive, fileLevel bool) {
 	in.addError(de)
 }
 
-// goDirectivePrefix returns the PREFIX of d, a //go:directive before the
-// package clause, if d is valid and its PATH is path.
-func goDirectivePrefix(d ast.Directive, path string) (string, bool) {
-	if d.Tool != "go" || d.Name != "directive" {
-		return "", false
+// goDirectiveDecl returns the PREFIX and PATH of d, a directive before the
+// package clause, if d is a valid //go:directive.
+func goDirectiveDecl(d ast.Directive) (prefix, path string, ok bool) {
+	if !isGoDirective(d) {
+		return "", "", false
 	}
 	args, err := d.ParseArgs()
-	if err != nil || len(args) != 2 || !validTool(args[0].Arg) || args[1].Arg != path {
-		return "", false
+	if err != nil || len(args) != 2 || !validTool(args[0].Arg) {
+		return "", "", false
 	}
-	return args[0].Arg, true
+	return args[0].Arg, args[1].Arg, true
 }
 
 // An Error is an error in a directive comment.
@@ -168,7 +203,7 @@ func (in *Inspector) sortErrors() {
 // The errors of an Inspector returned by [New] are described there.
 // The errors of an Inspector returned by [Inspector.FilterPath] are those
 // meant for its tool: those for malformed directives whose tool is
-// one of the tool's prefixes in the file, and those for invalid
+// one of the tool's prefixes, and those for invalid or unused
 // //go:directive lines whose PATH is the tool's path. The same holds for
 // [Inspector.Filter]; if names were passed to FilterPath, they also include
 // an error for each directive of the tool whose name is not one of them.
@@ -280,27 +315,25 @@ func (in *Inspector) Filter(a *analysis.Analyzer, defaultPrefix string, names ..
 // FilterPath returns an Inspector holding the subset of in's directives that
 // are meant for the tool identified by path.
 //
-// A file declares the directive prefixes (tools) of a tool with
-// file-level directives of the form
+// A package declares the directive prefixes (tools) of a tool with
+// directives of the form
 //
 //	//go:directive PREFIX PATH
 //
 // where PATH identifies the tool. By convention, it is the import path of
 // the package declaring an analyzer, or, for prefixes shared by the
-// analyzers of a module, the module path. For each file, FilterPath selects
-// a set of prefixes and keeps the directives whose Tool is in the set:
+// analyzers of a module, the module path. A //go:directive must precede
+// the package clause of a file, and applies to every file of the package.
+// The //go:directive lines of all files accumulate, together with the
+// declarations passed to [New]: a tool may have several prefixes, and
+// several tools may share a prefix.
 //
-//   - If the file has a //go:directive whose PATH is path, the set is
-//     the PREFIXes of those lines.
-//   - Otherwise, if declarations passed to [New] have a Path that is
-//     path, the set is their Prefixes.
-//   - Otherwise, the set is {defaultPrefix}.
+// FilterPath keeps the directives whose Tool is a prefix declared for path,
+// in any file. If there is none, it keeps those whose Tool is defaultPrefix.
 //
-// So the declarations passed to New are the initial set for every file,
-// overridden in a file by its //go:directive lines for path.
-//
-// If path is "", the set is {defaultPrefix} for every file: //go:directive
-// lines and the declarations passed to New are ignored.
+// If path is "", FilterPath keeps the directives whose Tool is
+// defaultPrefix: //go:directive lines and the declarations passed to New
+// are ignored.
 //
 // If names are given, they are the only valid directive names of the tool:
 // a selected directive whose Name is not one of them is omitted from the
@@ -310,9 +343,10 @@ func (in *Inspector) Filter(a *analysis.Analyzer, defaultPrefix string, names ..
 // It is an error to call FilterPath or [Inspector.Filter] on an Inspector
 // returned by either.
 //
-// A //go:directive must precede the package clause. One that does not, or
-// that does not have the form above, has no effect on the selection; [New]
-// records it as an error (see [Inspector.Errors]).
+// A //go:directive that does not precede the package clause, or that does
+// not have the form above, has no effect on the selection; [New] records it
+// as an error (see [Inspector.Errors]), as it does a //go:directive whose
+// prefix no directive in the package uses.
 func (in *Inspector) FilterPath(path, defaultPrefix string, names ...string) *Inspector {
 	out := &Inspector{fset: in.fset, files: in.files, decls: in.decls}
 	// keep adds d to out if its name is valid, and records an error otherwise.
@@ -340,38 +374,24 @@ func (in *Inspector) FilterPath(path, defaultPrefix string, names ...string) *In
 		out.sortErrors()
 		return out
 	}
-	// The prefixes declared to New.
-	initial := make(map[string]bool)
+	// The prefixes declared for path, by New's caller and the package.
+	ps := make(map[string]bool)
 	for _, d := range in.decls {
 		if d.Path == path {
-			initial[d.Prefix] = true
+			ps[d.Prefix] = true
 		}
 	}
-	for _, f := range in.files {
-		// The directives of f, and those before its package clause.
-		fdirs := in.between(f.FileStart, f.FileEnd+1)
-		ps := make(map[string]bool)
-		for _, d := range in.between(f.FileStart, f.Package) {
-			if p, ok := goDirectivePrefix(d, path); ok {
-				ps[p] = true
-			}
+	if len(ps) == 0 {
+		ps[defaultPrefix] = true
+	}
+	for _, d := range in.dirs {
+		if ps[d.Tool] {
+			keep(d)
 		}
-		if len(ps) == 0 {
-			ps = initial
-		}
-		if len(ps) == 0 {
-			ps = map[string]bool{defaultPrefix: true}
-		}
-		for _, d := range fdirs {
-			if ps[d.Tool] {
-				keep(d)
-			}
-		}
-		for _, e := range in.errs {
-			if f.FileStart <= e.Pos && e.Pos <= f.FileEnd &&
-				(e.Tool != "" && ps[e.Tool] || e.Path != "" && e.Path == path) {
-				out.errs = append(out.errs, e)
-			}
+	}
+	for _, e := range in.errs {
+		if e.Tool != "" && ps[e.Tool] || e.Path != "" && e.Path == path {
+			out.errs = append(out.errs, e)
 		}
 	}
 	// The files need not be in position order.
